@@ -38,6 +38,7 @@ async function run() {
     await popup.waitFor();
     assert.equal(await page.evaluate(() => window.overlay), true);
     assert.equal(await popup.locator('button:disabled').count(), 1);
+    assert.equal(await popup.locator('.space-picker-contents').textContent(), 'TiN・ウィンドウ 1 枚');
     await page.evaluate(() => emit('frontmost-update', 10)); // ポップアップ中の再描画
     assert.equal(await label.getAttribute('aria-expanded'), 'true');
     if (process.env.TIN_PICKER_PREVIEW) await page.screenshot({ path: process.env.TIN_PICKER_PREVIEW });
@@ -53,6 +54,14 @@ async function run() {
       document.querySelector('#space-add-btn').click();
     });
     assert.equal(await label.isDisabled(), true);
+    // 注意書きと進み具合は、終わるまで読める濃さで出し続ける
+    const strip = page.locator('#space-progress');
+    assert.match(await strip.textContent(), /^ウィンドウ 3 枚を移動中終わるまで/);
+    await page.evaluate(() => { emit('space-carry-progress', { phase: 'carry', done: 2, total: 3 }); emit('frontmost-update', 10); });
+    await page.waitForTimeout(2600); // 以前はトーストで、移動の途中に消えていた
+    assert.match(await strip.textContent(), /移動中 2\/3/);
+    assert.equal(await label.textContent(), '移動中 2/3');
+    assert.equal(await label.evaluate(el => getComputedStyle(el).opacity), '1');
     assert.deepEqual(await page.evaluate(() => window.calls), [['push-to-space-to', { targetSpaceId: 88 }]]);
     await page.evaluate(() => {
       window.spaces = [{ id: 88, index: 1, isCurrent: true }];
@@ -60,6 +69,13 @@ async function run() {
       window.finish({ ok: true, moved: [10] });
     });
     await page.getByText('デスクトップ 1/1').waitFor();
+    assert.equal(await strip.count(), 0);
+    // 上部バーの右端のボタンが窓の外に出ない
+    for (const width of [760, 821, 900, 1040, 1041, 1120]) {
+      await page.setViewportSize({ width, height: 480 });
+      const over = await page.evaluate(() => { const t = document.getElementById('titlebar'); return t.scrollWidth - t.clientWidth; });
+      assert.ok(over <= 0, `幅 ${width} で ${over}px はみ出す`);
+    }
     assert.equal(await page.locator('#space-next-btn').isDisabled(), true);
     assert.equal(await page.locator('#space-prev-btn').isDisabled(), true);
     await page.setViewportSize({ width: 560, height: 340 });
@@ -75,7 +91,7 @@ async function run() {
     await page.getByText('追加できませんでした', { exact: true }).waitFor();
     assert.equal(await label.isDisabled(), false);
     assert.deepEqual(errors, []);
-    console.log('PASS: desktop picker, overlay, rerender, keyboard, move, lock, single desktop, new desktop, error');
+    console.log('PASS: desktop picker, overlay, rerender, keyboard, move, lock, progress, header width, single desktop, new desktop, error');
   } finally { await browser.close(); }
 }
 

@@ -3,7 +3,8 @@
 
 :root {
   --tin-sans: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
-  --tin-mono: "SFMono-Regular", "SF Mono", "Cascadia Code", Consolas, monospace;
+  /* ui-monospace と Menlo が無いと、SF Mono を別に入れていない Mac では Courier になる */
+  --tin-mono: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, "Cascadia Code", Consolas, monospace;
   --tin-radius: 3px;
   /* ヘッダー高さの正はここ (#titlebar に !important で当たる)。
      main.js の TITLEBAR_H / GROUPY_Y_OFFSET と必ず一致させること —
@@ -178,14 +179,14 @@ body.drawer-open #drawer-toggle-btn::after { opacity: 1; }
 
 #command-btn {
   width: auto !important;
-  min-width: 43px;
+  grid-auto-flow: column;
   gap: 5px;
   padding: 0 7px;
   font: 600 8px/1 var(--tin-mono);
   letter-spacing: .04em;
 }
 
-#command-btn kbd { color: var(--tin-text-4); font: inherit; }
+#command-btn kbd { color: var(--tin-text-3); font: inherit; }
 
 #titlebar-grid {
   align-items: stretch !important;
@@ -286,15 +287,19 @@ body.drawer-open #drawer-toggle-btn::after { opacity: 1; }
   align-items: center;
   height: 27px;
   margin: 0 2px;
-  border: 1px solid var(--tin-line);
+  border: 1px solid var(--tin-line-strong);
   border-radius: 2px;
 }
 #titlebar-controls .space-ctl .grid-opt {
   height: 25px !important;
   min-width: 22px !important;
   padding: 0 4px !important;
+  transition-property: color, background-color, border-color, opacity;  /* 幅を変えたときに寸法まで動かさない */
 }
 #titlebar-controls .space-ctl .space-label {
+  /* 「デスクトップ 2/4」⇔「移動中 3/5」で隣のボタンが動かないようにする */
+  min-width: 112px !important;
+  gap: 5px;
   padding: 0 6px !important;
   color: var(--tin-text-2) !important;
   font: 600 10px/1 var(--tin-mono) !important;
@@ -302,27 +307,59 @@ body.drawer-open #drawer-toggle-btn::after { opacity: 1; }
 }
 #titlebar-controls .space-label::after {
   content: '';
-  margin: -3px 0 0 6px;
+  margin: -3px 1px 0;
   width: 4px;
   height: 4px;
   border: solid currentColor;
   border-width: 0 1px 1px 0;
   transform: rotate(45deg);
 }
-#titlebar-controls .space-label[aria-expanded="true"],
-#titlebar-controls .space-ctl .space-add {
+#titlebar-controls .space-label .sl-icon { display: none; }
+#titlebar-controls .space-label[aria-expanded="true"] {
   color: var(--tin-cyan) !important;
   background: var(--tin-cyan-soft) !important;
 }
-#titlebar-controls .space-ctl .space-add {
-  font-size: 14px !important;
-  border-left-color: var(--tin-line) !important;
-}
+#titlebar-controls .space-ctl .space-add { color: var(--tin-cyan) !important; }
 #titlebar-controls .space-ctl .grid-opt:disabled {
   opacity: .3;
   cursor: default;
   background: transparent !important;
+  border-color: transparent !important;
 }
+/* 移動中は番号の欄がそのまま進み具合になるので、薄くしない */
+body.space-busy #titlebar-controls .space-ctl .space-label { opacity: 1; color: var(--tin-cyan) !important; }
+body.space-busy #titlebar-controls .space-label::after { display: none; }
+body.space-busy #tin-tooltip { display: none; }
+
+#space-progress {
+  position: fixed;
+  z-index: 10002;
+  top: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  box-sizing: border-box;
+  max-width: calc(100vw - 12px);
+  height: 28px;
+  padding: 0 12px;
+  overflow: hidden;
+  color: var(--tin-text-2);
+  background: var(--tin-surface);
+  border: 1px solid rgba(var(--tin-cyan-rgb), .5);
+  border-radius: 3px;
+  box-shadow: var(--tin-shadow);
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+#space-progress b { color: var(--tin-cyan); font-weight: 650; font-variant-numeric: tabular-nums; }
+#space-progress span { overflow: hidden; text-overflow: ellipsis; }
+#space-progress i { position: absolute; bottom: 0; left: 0; height: 2px; background: var(--tin-cyan); transition: width .2s ease; }
+#space-progress.waiting i { width: 30%; animation: space-progress-wait 1.4s ease-in-out infinite alternate; }
+@keyframes space-progress-wait { from { left: 0; } to { left: 70%; } }
+@media (prefers-reduced-motion: reduce) { #space-progress.waiting i { width: 100%; opacity: .4; animation: none; } }
 
 #view-mode-btn.active-mode,
 #view-mode-btn:hover { color: var(--tin-cyan) !important; }
@@ -671,12 +708,16 @@ body.gp-edit .gp-cell {
   padding: 5px;
   -webkit-app-region: no-drag;
 }
+.space-picker-title { padding: 6px 9px 0; font-size: 12px; font-weight: 650; color: var(--tin-text); }
+.space-picker-contents { padding: 4px 9px 8px; font-size: 11px; color: var(--tin-text-2); white-space: nowrap; }
 .space-picker-heading {
+  padding: 8px 9px 5px;
   font-size: 10px;
   font-weight: 600;
-  padding: 6px 9px;
   color: var(--tin-text-3);
+  border-top: 1px solid var(--tin-line);
 }
+.space-picker-sep { height: 1px; margin: 4px 0; background: var(--tin-line); }
 .space-picker-item {
   display: flex;
   align-items: center;
@@ -696,8 +737,8 @@ body.gp-edit .gp-cell {
 .space-picker-item:focus-visible { outline: 1px solid var(--tin-cyan); outline-offset: -1px; }
 .space-picker-item[aria-current] { color: var(--tin-cyan); background: var(--tin-cyan-soft); cursor: default; }
 .space-picker-item .sp-current { font-size: 10px; margin-left: auto; }
-.space-picker-item .sp-icon { width: 15px; font-size: 14px; line-height: 1; color: var(--tin-cyan); }
-.space-picker-item.sp-add { margin-top: 4px; border-top: 1px solid var(--tin-line); }
+.space-picker-item .sp-icon { display: inline-flex; width: 15px; height: 15px; color: var(--tin-cyan); }
+.space-picker-item .sp-icon svg { width: 15px; height: 15px; }
 .ctx-item { color: var(--tin-text-2) !important; border-radius: 2px !important; }
 .ctx-item:hover { color: var(--tin-text) !important; background: var(--tin-surface-hover) !important; }
 .ctx-sep { background: var(--tin-line) !important; }
@@ -994,12 +1035,21 @@ body[data-theme="light"] #tin-hotkey-help { background: rgba(224, 230, 235, .72)
   #help-btn,
   #settings-btn { display: none !important; }
   #title { max-width: 110px; }
+  /* 「デスクトップ 2/4」→「▭ 2/4」。文字のままだとタブの場所が無くなり、右端のボタンが窓の外に出る */
+  #titlebar-controls .space-ctl .space-label { min-width: 64px !important; }
+  #titlebar-controls .space-label .sl-word { display: none; }
+  #titlebar-controls .space-label .sl-icon { display: block; }
+}
+
+@media (max-width: 900px) {
+  #titlebar-controls .space-ctl .space-add { display: none !important; }  /* 同じ操作はメニューにある */
+  #titlebar-drag { min-width: 72px; }
 }
 
 @media (max-width: 820px) {
   #command-btn { display: none !important; }
   #titlebar-controls .grid-opt:not(.grid-size-cycle):not(.space-opt) { display: none !important; }
-  #titlebar-controls .space-ctl .space-label { font-size: 9px !important; }
+  #titlebar-controls .space-ctl .space-label { min-width: 56px !important; }
   #title { max-width: 88px; }
 }
 
