@@ -443,7 +443,14 @@ function getSpacesList() {
 }
 function getSpaceForWindows(wns) {
   if (!vda || !Array.isArray(wns)) return [];
-  return wns.map(wn => { try { return vda.winDesktop(Number(wn)); } catch { return -1; } });
+  return wns.map(wn => {
+    try { return { wn, spaceId: vda.winDesktop(Number(wn)) }; }
+    catch { return { wn, spaceId: -1 }; }
+  });
+}
+function goToSpace(id) {
+  if (!vda || !Number.isInteger(id) || id < 0) return;
+  vda.goTo(id);
 }
 function moveWindowsToSpaceId(wns, spaceId) {
   if (!vda || !Array.isArray(wns)) return 0;
@@ -491,6 +498,7 @@ module.exports = {
   moveWindowsToActiveSpace,
   moveWindowsToSpaceId,
   getSpaceForWindows,
+  goToSpace,
   getSpacesList,
   spacesCapable,
   setWindowSticky,

@@ -963,7 +963,7 @@ static napi_value MoveWindowsToSpaceId(napi_env env, napi_callback_info info) {
         NSLog(@"[tin] moveWindowsToSpaceId wn=%d %llu→%llu %@", wn,
               (unsigned long long)spaceBefore, (unsigned long long)(uint64_t)targetSpace,
               spaceAfter == (uint64_t)targetSpace ? @"OK" : @"FAILED");
-        moved++;
+        if (spaceAfter == (uint64_t)targetSpace) moved++;
     }
 
     napi_value result;
@@ -1678,6 +1678,45 @@ static napi_value McSnapshot(napi_env env, napi_callback_info info) {
     return result;
 }
 
+// mcAddSpace(displayIndex) → bool。指定画面の「+」だけを押す。
+// 追加後のデスクトップの ID と所属画面は JS 側で一覧を読み直して確認する。
+static napi_value McAddSpace(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg, result;
+    napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+    int32_t di = -1;
+    if (argc) napi_get_value_int32(env, arg, &di);
+    bool ok = false;
+    pid_t pid = dockPid();
+    if (pid && di >= 0) {
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        NSArray *displays = mcDisplays(app);
+        if (di < (int32_t)displays.count) {
+            id display = displays[di];
+            id add = mcFindById(display, @"mc.spaces.add", 3);
+            // Dock の版によって識別子が異なる場合は、一覧と同じ階層の追加ボタンを確認する。
+            if (!add) {
+                id list = mcFindById(display, @"mc.spaces.list", 3);
+                id bar = list ? mcAttr((__bridge AXUIElementRef)list, kAXParentAttribute) : nil;
+                if (bar) for (id b in mcChildren((__bridge AXUIElementRef)bar)) {
+                    AXUIElementRef button = (__bridge AXUIElementRef)b;
+                    if (![mcAttr(button, kAXRoleAttribute) isEqual:@"AXButton"]) continue;
+                    NSString *desc = mcAttr(button, kAXDescriptionAttribute);
+                    if ([desc isKindOfClass:[NSString class]] &&
+                        ([desc containsString:@"追加"] || [desc localizedCaseInsensitiveContainsString:@"add"])) {
+                        add = b;
+                        break;
+                    }
+                }
+            }
+            if (add) ok = AXUIElementPerformAction((__bridge AXUIElementRef)add, kAXPressAction) == kAXErrorSuccess;
+        }
+        CFRelease(app);
+    }
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
+
 // mcPressSpace(displayIndex, spaceIndex) → bool
 // スペースバーのデスクトップを押す = Mission Control を閉じてそのデスクトップへ切り替わる。
 static napi_value McPressSpace(napi_env env, napi_callback_info info) {
@@ -1835,6 +1874,8 @@ static napi_value Init(napi_env env, napi_value exports) {
     napi_set_named_property(env, exports, "warpCursor", fn);
     napi_create_function(env, NULL, 0, McSnapshot, NULL, &fn);
     napi_set_named_property(env, exports, "mcSnapshot", fn);
+    napi_create_function(env, NULL, 0, McAddSpace, NULL, &fn);
+    napi_set_named_property(env, exports, "mcAddSpace", fn);
     napi_create_function(env, NULL, 0, McPressSpace, NULL, &fn);
     napi_set_named_property(env, exports, "mcPressSpace", fn);
     napi_create_function(env, NULL, 0, McToggle, NULL, &fn);

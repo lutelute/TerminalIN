@@ -300,6 +300,24 @@ body.drawer-open #drawer-toggle-btn::after { opacity: 1; }
   font: 600 10px/1 var(--tin-mono) !important;
   white-space: nowrap;
 }
+#titlebar-controls .space-label::after {
+  content: '';
+  margin: -3px 0 0 6px;
+  width: 4px;
+  height: 4px;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: rotate(45deg);
+}
+#titlebar-controls .space-label[aria-expanded="true"],
+#titlebar-controls .space-ctl .space-add {
+  color: var(--tin-cyan) !important;
+  background: var(--tin-cyan-soft) !important;
+}
+#titlebar-controls .space-ctl .space-add {
+  font-size: 14px !important;
+  border-left-color: var(--tin-line) !important;
+}
 #titlebar-controls .space-ctl .grid-opt:disabled {
   opacity: .3;
   cursor: default;
@@ -644,9 +662,42 @@ body.gp-edit .gp-cell {
 .glp-btn.primary,
 .grid-size-custom-btn { color: var(--tin-void) !important; background: var(--tin-cyan) !important; }
 .glp-btn.secondary { color: var(--tin-text-2) !important; background: var(--tin-surface-raised) !important; }
-.space-picker-item { color: var(--tin-text-3) !important; border-radius: 2px !important; }
-.space-picker-item:hover { color: var(--tin-text) !important; background: var(--tin-surface-hover) !important; }
-.space-picker-item.current { color: var(--tin-cyan) !important; }
+.space-picker-popup {
+  position: fixed;
+  z-index: 9999;
+  min-width: 242px;
+  max-height: min(430px, 100vh - 54px);
+  overflow-y: auto;
+  padding: 5px;
+  -webkit-app-region: no-drag;
+}
+.space-picker-heading {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 6px 9px;
+  color: var(--tin-text-3);
+}
+.space-picker-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 8px;
+  padding: 8px;
+  font-size: 12px;
+  cursor: pointer;
+  border: none;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--tin-text);
+  white-space: nowrap;
+}
+.space-picker-item:enabled:hover,
+.space-picker-item:focus-visible { background: var(--tin-surface-hover); }
+.space-picker-item:focus-visible { outline: 1px solid var(--tin-cyan); outline-offset: -1px; }
+.space-picker-item[aria-current] { color: var(--tin-cyan); background: var(--tin-cyan-soft); cursor: default; }
+.space-picker-item .sp-current { font-size: 10px; margin-left: auto; }
+.space-picker-item .sp-icon { width: 15px; font-size: 14px; line-height: 1; color: var(--tin-cyan); }
+.space-picker-item.sp-add { margin-top: 4px; border-top: 1px solid var(--tin-line); }
 .ctx-item { color: var(--tin-text-2) !important; border-radius: 2px !important; }
 .ctx-item:hover { color: var(--tin-text) !important; background: var(--tin-surface-hover) !important; }
 .ctx-sep { background: var(--tin-line) !important; }

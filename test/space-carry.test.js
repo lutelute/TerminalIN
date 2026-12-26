@@ -8,7 +8,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert');
-const { planCarry, grabCandidates, carryToSpace, chooseMcGrab, chooseMcGroupGrab, planMcHide, mcClusters, mcIconPoint, pickMcDisplay, mcTitleKey } = require('../lib/space-carry');
+const { planCarry, groupCarry, workspaceDesktops, pressDesktop, visibleSpace, grabCandidates, carryToSpace, chooseMcGrab, chooseMcGroupGrab, planMcHide, mcClusters, mcIconPoint, pickMcDisplay, mcTitleKey } = require('../lib/space-carry');
 
 const D = 'disp-1';
 const SPACES = [
@@ -273,7 +273,8 @@ function fakeMc(opts = {}) {
         if (opts.strayOnDrop && !mc.strayDone) { mc.strayDone = true; for (const wn of opts.strayOnDrop) byWn.get(wn).space = order[k]; }
       }
       // 実機で起きた「落としたあと (並べ直しの途中に背景を押して) Mission Control が閉じる」の再現
-      if (opts.closeAfterDrops && opts.closeAfterDrops.includes(++mc.drops)) { mc.open = false; st.log.push('mc closed by itself'); }
+      mc.drops++;
+      if (opts.closeAfterDrops?.includes(mc.drops)) { mc.open = false; st.log.push('mc closed by itself'); }
       mc.held = null;
     }
   };
@@ -614,4 +615,205 @@ test('Mission Control: 途中で Mission Control が閉じたら開き直して�
   assert.ok(st.log.includes('mc closed by itself'));
   assert.strictEqual(st.log.filter(l => l === 'mc open').length, 2, '開き直しは 1 回: ' + st.log.join(','));
   assert.ok(!st.log.some(l => l.startsWith('raise')), '切替キーの方式は使わない: ' + st.log.join(','));
+});
+
+const upper = { x: -976, y: -1440, width: 3440, height: 1440 };
+const multiDisplay = () => [
+  { id: 30, type: 0, display: 'main', isVisible: true, isCurrent: true },
+  { id: 40, type: 0, display: 'upper', isVisible: true, isCurrent: false },
+  { id: 41, type: 4, display: 'upper', isVisible: false, isCurrent: false },
+];
+
+test('別の画面にフォーカスがあっても、TiN の画面の通常デスクトップだけを数える', () => {
+  const spaces = multiDisplay();
+  assert.deepStrictEqual(workspaceDesktops(spaces, 40), [{ id: 40, index: 1, isCurrent: true, label: '' }]);
+  assert.deepStrictEqual(workspaceDesktops(spaces, 0), []);
+  spaces.push({ id: 42, type: 0, display: 'upper' });
+  assert.strictEqual(workspaceDesktops(spaces, 42)[1].isCurrent, true);
+  assert.strictEqual(visibleSpace({ getSpacesList: () => spaces }, 42), 40);
+  assert.strictEqual(planCarry(spaces, 40, { direction: 1 }).barIndex, 2);
+});
+
+function desktopDock() {
+  const spaces = multiDisplay();
+  const state = { open: false, added: [], selected: [] };
+  const ax = {
+    getSpacesList: () => [...spaces],
+    getActiveSpaceId: () => 30,
+    mcToggle() { state.open = !state.open; return true; },
+    mcSnapshot: () => !state.open ? null : [
+      { x: 0, y: 0, w: 1512, h: 982, spaces: [{}] },
+      { x: upper.x, y: upper.y, w: upper.width, h: upper.height, spaces: spaces.filter(s => s.display === 'upper') },
+    ],
+    mcAddSpace(i) {
+      state.added.push(i);
+      spaces.splice(2, 0, { id: 90, type: 0, display: 'upper', isVisible: false });
+      return true;
+    },
+    mcPressSpace(i, k) {
+      state.selected.push([i, k]);
+      spaces.filter(s => s.display === 'upper').forEach((s, j) => { s.isVisible = j === k; });
+      state.open = false;
+      return true;
+    },
+  };
+  return { ax, spaces, state };
+}
+
+test('追加は TiN 側の＋を 1 度だけ押す。末尾が全画面でも、新しい ID を読み直して選ぶ', async () => {
+  const { ax, spaces, state } = desktopDock();
+  const job = { source: 40, displayFrame: upper };
+  const result = await pressDesktop(deps(ax), job);
+  assert.deepStrictEqual(result, { ok: true, target: 90 });
+  assert.deepStrictEqual(state.added, [1]);
+  assert.strictEqual(state.open, false);
+  assert.strictEqual(planCarry(spaces, 40, { targetSpaceId: result.target }).barIndex, 1);
+  assert.deepStrictEqual(await pressDesktop(deps(ax), { ...job, target: 90 }), result);
+  assert.deepStrictEqual(state.selected, [[1, 1]]);
+  assert.strictEqual(state.open, false);
+  assert.strictEqual(visibleSpace(ax, 40), 90);
+  assert.strictEqual(visibleSpace(ax, 30), 30);
+});
+
+test('追加できない・別画面で増えた場合や画面が抜けた場合は移動せず、Mission Control も閉じる', async () => {
+  const { ax, spaces, state } = desktopDock();
+  const job = { source: 40, displayFrame: upper };
+  assert.strictEqual((await pressDesktop(deps(ax), { ...job, displayFrame: { ...upper, y: 0 } })).reason, 'display-changed');
+  assert.deepStrictEqual(state.added, []);
+  ax.mcAddSpace = () => false;
+  assert.strictEqual((await pressDesktop(deps(ax), job)).reason, 'cannot-add');
+  ax.mcAddSpace = () => { spaces.push({ id: 99, display: 'main', type: 0 }); return true; };
+  assert.strictEqual((await pressDesktop(deps(ax), job)).reason, 'cannot-add');
+  assert.strictEqual(state.open, false);
+  state.open = true;
+  assert.strictEqual((await pressDesktop(deps(ax), job)).reason, 'busy');
+  assert.strictEqual(state.open, true, '利用者が開いていた Mission Control は操作しない');
+});
+
+test('別画面がアクティブで切替キーが無効でも、内蔵端末と TiN を対象画面の指定先へ送る', async () => {
+  const { ax, spaces, state } = desktopDock();
+  spaces.push({ id: 90, type: 0, display: 'upper', isVisible: false });
+  const f = fakeAx({ active: 40, own: [900, 901] });
+  Object.assign(f.ax, ax);
+  const plan = planCarry(spaces, 40, { direction: 1 });
+  const r = await carryToSpace(deps(f.ax), { plan, displayFrame: upper, hotkeys: { right: { enabled: false } }, ownWns: [900, 901] });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.endedOn, 90);
+  assert.deepStrictEqual(state.selected, [[1, 2]]);
+  assert.strictEqual(f.ownSpace.get(900), 90);
+  assert.strictEqual(f.ownSpace.get(901), 90);
+  assert.ok(!f.st.log.some(l => l.startsWith('switch')));
+});
+
+test('切替失敗は成功にせず、まだ移動していない本体を見えない場所へ送らない', async () => {
+  const { ax, ownSpace } = fakeAx({ own: [900] });
+  const plan = planCarry(SPACES, 3, { direction: 1 });
+  const r = await carryToSpace(deps(ax), { plan, hotkeys: { right: { enabled: false } }, ownWns: [900] });
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.endedOn, 3);
+  assert.strictEqual(ownSpace.get(900), 3);
+});
+
+test('Mission Control: 上下の外部ディスプレイの上端までドラッグし、その画面の中で離す', async () => {
+  for (const y of [-1440, 982]) {
+    const wins = [term(1, 0)];
+    const { ax, st, mc } = fakeMc({ windows: wins, own: [900] });
+    const snapshot = ax.mcSnapshot, post = ax.postMouse;
+    const offset = r => ({ ...r, y: r.y + y });
+    ax.mcSnapshot = () => snapshot()?.map(d => ({ ...offset(d), spaces: d.spaces.map(offset), windows: d.windows.map(offset) })) || null;
+    ax.postMouse = (kind, x, py) => {
+      assert.ok(py >= y && py < y + 982, '他画面に飛び出した: ' + py);
+      post(kind, x, py - y);
+    };
+    const plan = planCarry(SPACES, 3, { direction: 1 });
+    const r = await carryToSpace(deps(ax), { plan, hotkeys: HK, externals: wins.map(ext), ownWns: [900],
+      displayFrame: { x: 0, y, width: 1512, height: 982 } });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(mc.drops, 1);
+    assert.ok(st.log.includes('press 10'));
+  }
+});
+
+test('ドラッグ中に例外が出てもマウスの押下を解除して元の位置に戻す', async () => {
+  for (const create of [fakeMc, fakeAx]) {
+    const wins = [term(1, 0)];
+    const { ax, st, mc } = create({ windows: wins });
+    const post = ax.postMouse;
+    ax.postMouse = (kind, x, y) => {
+      if (kind === 'drag') throw new Error('drag failed');
+      post(kind, x, y);
+    };
+    const plan = planCarry(SPACES, 3, { direction: 1 });
+    await assert.rejects(carryToSpace(deps(ax), { plan, hotkeys: HK, externals: wins.map(ext) }), /drag failed/);
+    assert.strictEqual(st.mouseDown, false);
+    assert.strictEqual(mc ? mc.held : st.held, null);
+    assert.deepStrictEqual(st.cursor, { x: 5, y: 5 });
+  }
+});
+
+test('ターミナル 25 枚を 1 回のドラッグで移動し、内蔵端末も到着。同じアプリの未接続の窓は元に戻る', async () => {
+  const app = 'ターミナル';
+  const wins = Array.from({ length: 26 }, (_, i) => term(i + 1, 0, { app, title: 'shell-' + i }));
+  const thumbs = Object.fromEntries(wins.map(({ wn }) => [wn, { x: 420 + wn * 2, y: 205 + wn, w: 125, h: 110 }]));
+  const { ax, st, mc, byWn, ownSpace } = fakeMc({ windows: wins, own: [900, 901], thumbs });
+  const plan = planCarry(SPACES, 3, { direction: 1 });
+  const result = await carryToSpace({ ...deps(ax), sourceWindows: visibleFrom(byWn, st) }, {
+    plan, hotkeys: HK, hideApps: new Set([app]), ownWns: [900, 901],
+    externals: wins.slice(0, 25).map(w => ({ ...ext(w), app, title: 'old' })),
+  });
+  assert.strictEqual(result.ok, true, JSON.stringify(result));
+  assert.strictEqual(result.moved.length, 25);
+  assert.strictEqual(result.endedOn, plan.target);
+  assert.strictEqual(mc.drops, 1);
+  assert.strictEqual(st.log.filter(l => l.startsWith('grab group')).length, 1);
+  assert.ok(wins.slice(0, 25).every(w => byWn.get(w.wn).space === plan.target));
+  assert.deepStrictEqual([...ownSpace.values()], [plan.target, plan.target]);
+  assert.strictEqual(byWn.get(26).space, plan.source);
+  assert.strictEqual(byWn.get(26).minimized, false);
+});
+
+test('ドロップ直後に移った窓が切替時に元へ戻ったら成功枚数から外す', async () => {
+  const wins = [term(1, 0)];
+  const { ax, byWn } = fakeMc({ windows: wins });
+  const plan = planCarry(SPACES, 3, { direction: 1 });
+  const press = ax.mcPressSpace;
+  ax.mcPressSpace = (di, k) => { byWn.get(1).space = plan.source; return press(di, k); };
+  const result = await carryToSpace(deps(ax), { plan, hotkeys: HK, externals: wins.map(ext) });
+  assert.strictEqual(result.ok, false);
+  assert.deepStrictEqual(result.moved, []);
+  assert.strictEqual(result.failed[0].reason, 'not-arrived');
+});
+
+test('複数のデスクトップに端末が散っていても、同じ移動先へまとめて呼び寄せる', () => {
+  const ext = [1, 2, 3, 4, 5, 6].map(wn => ({ wn }));
+  const locations = [10, 3, 20, 10, 99, 375].map((spaceId, i) => ({ wn: i + 1, spaceId }));
+  const groups = groupCarry(SPACES, ext, locations, 20, 3);
+  assert.deepStrictEqual(groups.map(g => [g.plan.source || g.plan.reason, g.externals.map(e => e.wn)]), [
+    [3, [2]], [10, [1, 4]], ['other-display', [5]], ['fullscreen-source', [6]],
+  ]);
+  assert.ok(groups.filter(g => g.plan.ok).every(g => g.plan.target === 20));
+  assert.deepStrictEqual(groupCarry(SPACES, [], [], 20), []);
+  assert.strictEqual(groupCarry(SPACES, [], [], 20, 3)[0].plan.target, 20);
+});
+
+test('山の一部の所属が遅れて反映されても、掴み直さず行き先を押す', async () => {
+  const wins = [term(1, 0), term(2, 0), term(3, 0)];
+  const { ax, st, mc, byWn } = fakeMc({ windows: wins, thumbs: STACK });
+  const read = ax.getSpaceForWindows;
+  let pending = true;
+  ax.getSpaceForWindows = ids => {
+    const result = read(ids);
+    if (mc.drops === 1 && pending && ids.includes(3)) {
+      pending = false;
+      result.find(s => s.wn === 3).spaceId = 3;
+    }
+    return result;
+  };
+  const plan = planCarry(SPACES, 3, { direction: 1 });
+  const result = await carryToSpace({ ...deps(ax), sourceWindows: visibleFrom(byWn, st) },
+    { plan, hotkeys: HK, externals: wins.map(ext) });
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(mc.drops, 1);
+  assert.ok(st.log.includes('press 10'));
+  assert.ok(!st.log.some(s => s.startsWith('switch')));
 });
