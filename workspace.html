@@ -2744,7 +2744,7 @@ function reportSpaceCarry(r) {
   showToast([r.message, detail + more].filter(Boolean).join('　') || 'デスクトップを移動できませんでした', 'error', 6500);
 }
 
-// ── 自動アップデート通知 (Windows) ──
+// ── 自動アップデート通知 (mac / Windows 共通) ──
 // main の lib/updater.js から 'update-status' を受け、ダウンロード中はさりげなく、
 // ダウンロード完了時は「今すぐ再起動して更新」ボタン付きのバナーを出す。
 // 設定画面の「バージョン情報」が開いている間だけ update-status を受け取るための差込口。
@@ -2766,7 +2766,15 @@ let _updStatusSink = null;
     const now = document.createElement('button');
     now.textContent = '今すぐ再起動';
     now.style.cssText = 'background:#2563eb;color:#fff;border:0;border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer;';
-    now.onclick = () => { try { ipcRenderer.invoke('update-install-now'); } catch {} };
+    now.onclick = async () => {
+      now.disabled = true;
+      label.textContent = '更新しています…';
+      try {
+        const r = await ipcRenderer.invoke('update-install-now');   // 成功すれば、返る前に再起動する
+        if (r && r.ok === false) label.textContent = `更新できませんでした: ${r.error || ''}`;
+      } catch (e) { label.textContent = `更新できませんでした: ${e.message}`; }
+      now.disabled = false;
+    };
     const later = document.createElement('button');
     // Windows は autoInstallOnAppQuit で終了時に入る。mac は「今すぐ再起動」を押した
     // ときだけ差し替えるので、閉じても入らない — 文言を分ける。
