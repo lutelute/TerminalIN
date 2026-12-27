@@ -115,8 +115,9 @@ jobs:
   mac:
     # win と同じ draft release を触るため直列化する(並行だと draft が重複生成される)。
     needs: [check, win]
-    # macos-14 は Apple Silicon ランナー。package.json の mac.target は arm64 のみ。
-    runs-on: macos-14
+    # macos-15 は Apple Silicon ランナー。package.json の mac.target は arm64 のみ。
+    # (macos-14 は廃止され、始まる前に「not supported」で取り消される。2026-12-28)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
