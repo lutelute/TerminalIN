@@ -32,7 +32,7 @@
 ## 次のアクション（最短ルート）
 
 1. **クリーンに依存を入れる**（arm64 prebuild の node-pty が入る）:
-   - ビルド/実行は **`C:\Users\shigenoburyuto\Documents\TerminalIN`**（既存 clone）で。
+   - ビルド/実行は **`C:\Users\<ユーザー名>\Documents\TerminalIN`**（既存 clone）で。
      Mac 共有(`C:\Mac\Home\...`)上で直接ビルドすると Mac の Mach-O .node を PE で上書きして壊す。
    - そこで `npm install`（install-script の node-gyp が VS 無しで失敗するが、その前に
      electron / node-pty(arm64 prebuild) は入る。`--ignore-scripts` でも可）。

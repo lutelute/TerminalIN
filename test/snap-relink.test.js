@@ -12,7 +12,7 @@ const W = (windowNumber, title, extra = {}) =>
   ({ windowNumber, app: 'ターミナル', title, width: 800, height: 600, ...extra });
 
 // 同一設定・同一 cwd のターミナル 2 枚は title まで完全に同じになる
-const SAME = 'ターミナル: shigenoburyuto — shigenoburyuto@Mac — ~ — -zsh — 52×38';
+const SAME = 'ターミナル: user — user@Mac — ~ — -zsh — 52×38';
 
 // ── findRelinkTarget (稼働中の再リンク) ──
 
@@ -37,14 +37,14 @@ test('claimed を除いた先に空いている窓があればそちらを引き
 });
 
 test('title 前方 40 文字一致でも引き継げる (末尾の桁数だけ変わるケース)', () => {
-  const base = 'ターミナル: TerminalIN — shigenoburyuto@Mac — ~/x — -zsh';
+  const base = 'ターミナル: TerminalIN — user@Mac — ~/x — -zsh';
   const info = { app: 'ターミナル', title: base + ' — 52×38' };
   const got = findRelinkTarget(info, [W(300, base + ' — 60×40')], () => false);
   assert.strictEqual(got.windowNumber, 300);
 });
 
 test('前方一致の候補も claimed なら引き継がない', () => {
-  const base = 'ターミナル: TerminalIN — shigenoburyuto@Mac — ~/x — -zsh';
+  const base = 'ターミナル: TerminalIN — user@Mac — ~/x — -zsh';
   const info = { app: 'ターミナル', title: base + ' — 52×38' };
   const got = findRelinkTarget(info, [W(300, base + ' — 60×40')], () => true);
   assert.strictEqual(got, null);

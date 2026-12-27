@@ -148,7 +148,7 @@ TiN が現在管理中のウィンドウ一覧。Snap / Release / Workspace 切�
       "app": "Terminal",
       "pid": 12345,
       "windowNumber": 678,
-      "title": "shigenoburyuto — -zsh — 80×24",
+      "title": "user — -zsh — 80×24",
       "windowIndex": 0,
       "slot": 0,
       "workspaceId": "ws-1",
