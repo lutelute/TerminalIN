@@ -90,8 +90,22 @@ async function run() {
     await page.evaluate(() => window.finish({ ok: false, message: '追加できませんでした' }));
     await page.getByText('追加できませんでした', { exact: true }).waitFor();
     assert.equal(await label.isDisabled(), false);
+    // 左右の矢印: 押した向きを送り、運び終わるまで次を受け付けない
+    await page.evaluate(() => {
+      window.spaces = [40, 88, 99].map((id, i) => ({ id, index: i + 1, isCurrent: i === 1 }));
+      return refreshDeskLabel(true);
+    });
+    await page.getByText('デスクトップ 2/3').waitFor();
+    for (const [id, direction] of [['prev', -1], ['next', 1]]) {
+      const arrow = page.locator(`#space-${id}-btn`);
+      await arrow.click();
+      assert.deepEqual(await page.evaluate(() => window.calls.at(-1)), ['push-to-space', { direction }]);
+      assert.equal(await arrow.isDisabled(), true);
+      await page.evaluate(() => window.finish({ ok: true, moved: [10] }));
+      await page.waitForFunction(i => !document.getElementById(`space-${i}-btn`).disabled, id);
+    }
     assert.deepEqual(errors, []);
-    console.log('PASS: desktop picker, overlay, rerender, keyboard, move, lock, progress, header width, single desktop, new desktop, error');
+    console.log('PASS: desktop picker, overlay, rerender, keyboard, move, lock, progress, header width, single desktop, new desktop, error, arrows');
   } finally { await browser.close(); }
 }
 
