@@ -19,7 +19,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execSync } = require('child_process');
-const { installFromZip } = require('../lib/updater-mac');
+const crypto = require('crypto');
+const http = require('http');
+const { installFromZip, verifyDownload, downloadTo } = require('../lib/updater-mac');
 
 const macOnly = { skip: process.platform !== 'darwin' ? 'macOS 専用 (ditto/xattr)' : false };
 
@@ -154,4 +156,52 @@ test('installFromZip: 前回の残骸 (.tin-old) があっても成功する', m
     assert.equal(markerOf(dest), 'NEW');
     assert.deepEqual(fs.readdirSync(appsDir), ['TiN.app']);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('installFromZip: いまの版と同じ署名にできなければ、差し替えずに旧版を残す', macOnly, () => {
+  const root = tmpdir();
+  try {
+    const updates = path.join(root, 'updates'); fs.mkdirSync(updates);
+    const src = makeApp(path.join(root, 'src'), 'TiN.app', 'NEW');
+    const zip = zipApp(src, path.join(root, 'TiN-new.zip'));
+    const appsDir = path.join(root, 'Applications'); fs.mkdirSync(appsDir);
+    const dest = makeApp(appsDir, 'TiN.app', 'OLD');
+    let seen = null;
+
+    const r = installFromZip(zip, updates, dest, (current, staged) => {
+      seen = [markerOf(current), markerOf(staged)];
+      throw new Error('署名できない');
+    });
+
+    assert.deepEqual(seen, ['OLD', 'NEW'], '入れ替える前に、隣に置いた新版へ署名する');
+    assert.equal(r.ok, false);
+    assert.match(r.error, /署名できない/);
+    assert.equal(markerOf(dest), 'OLD');
+    assert.deepEqual(fs.readdirSync(appsDir), ['TiN.app']);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('verifyDownload: 大きさか SHA-256 が Release と違えば例外', () => {
+  const root = tmpdir();
+  try {
+    const f = path.join(root, 'a.zip'); fs.writeFileSync(f, 'hello');
+    const digest = 'sha256:' + crypto.createHash('sha256').update('hello').digest('hex');
+    verifyDownload(f, { size: 5, digest });
+    verifyDownload(f, { size: 5, digest: null });   // digest を返さない古い Release は大きさだけ見る
+    assert.throws(() => verifyDownload(f, { size: 6, digest }), /途中で切れて/);
+    assert.throws(() => verifyDownload(f, { size: 5, digest: 'sha256:' + '0'.repeat(64) }), /一致しません/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('downloadTo: 途中で接続が切れたら待ち続けずに失敗する', async () => {
+  const root = tmpdir();
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-length': '1000' });
+    res.write('x'.repeat(100));
+    setTimeout(() => res.destroy(), 20);
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  try {
+    await assert.rejects(downloadTo(`http://127.0.0.1:${server.address().port}/a.zip`, path.join(root, 'a.zip')));
+  } finally { server.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
