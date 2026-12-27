@@ -4,6 +4,7 @@
 //   node scripts/space-playground.js           自動で › ‹ ＋ とメニュー、運べないときの動きを確かめ、片付けて終わる (約 1 分)
 //   node scripts/space-playground.js --keep    確かめたあとも開いたままにする。手で触り、テスト用 TiN を閉じると片付く
 //   node scripts/space-playground.js --manual  自動の確認をせず、すぐ手で触る
+//   node scripts/space-playground.js --many    端末 16 枚だけを snap し、› ‹ を 2 往復して速さを見る
 //
 // メインの画面に検証用のデスクトップを 2 枚足し、その中に次の窓を用意する。終わったら足した分だけ消す。
 //   snap する: ターミナル 3 枚 (うち 1 枚は Codex のように題名が 1 秒ごとに変わる)・Finder・Chrome (試験専用のプロファイル)
@@ -18,6 +19,7 @@ const ax = require(path.join(REPO, 'build', 'Release', 'ax_helper.node'));
 const { pressDesktop } = require(path.join(REPO, 'lib', 'space-carry.js'));
 const KEEP = process.argv.includes('--keep') || process.argv.includes('--manual');
 const AUTO = !process.argv.includes('--manual');
+const MANY = process.argv.includes('--many');
 const USERDATA = path.join(REPO, '.tin-test-userdata-play');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'tin-play-'));
 const SHOTS = process.env.TIN_PLAY_SHOTS || TMP;
@@ -94,27 +96,32 @@ const idle = () => Math.min(...jxa('ObjC.import("CoreGraphics"); [1,3,5,6,10,22]
       ax.moveWindows([{ ...w, x: main.x + 80 + i * 60, y: main.y + 120 + i * 40, width, height }], false);
     };
     const blink = `while [ ! -e '${STOP}' ]; do printf '\\\\033]0;[ ! ] Action Required | TINPLAY-codex\\\\007'; sleep 1; printf '\\\\033]0;[ . ] Action Required | TINPLAY-codex\\\\007'; sleep 1; done; exit`;
-    for (const [i, cmd] of [`echo TINPLAY 端末 1`, `clear; echo '題名が 1 秒ごとに変わる端末 (Codex の再現)'; ${blink}`, `echo TINPLAY 端末 3`, `echo 'snap しない端末 (動かないはず)'`].entries()) {
+    // --many: 普段の使い方に近い構成 (端末 16 枚だけ、全部 snap)。速さと、山ごと 1 回で動くかを見る
+    const cmds = [`echo TINPLAY 端末 1`, `clear; echo '題名が 1 秒ごとに変わる端末 (Codex の再現)'; ${blink}`, `echo TINPLAY 端末 3`, `echo 'snap しない端末 (動かないはず)'`];
+    if (MANY) cmds.splice(2, 2, ...Array.from({ length: 14 }, (_, k) => `echo TINPLAY 端末 ${k + 3}`));
+    for (const [i, cmd] of cmds.entries()) {
       const id = Number(/window id (\d+)/.exec(osa(`tell application "Terminal" to do script "${cmd}"`))[1]);
       terms.push(id);
       if (i !== 1) osa(`tell application "Terminal"
   set title displays custom title of selected tab of window id ${id} to true
-  set custom title of selected tab of window id ${id} to "TINPLAY-${i === 3 ? 'other' : i + 1}"
+  set custom title of selected tab of window id ${id} to "TINPLAY-${!MANY && i === 3 ? 'other' : i + 1}"
 end tell`);
-      await place(id, i);
+      await place(id, i % 8);
     }
-    const dir = path.join(TMP, 'TINPLAY-finder');
-    fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'これはテスト用.txt'), 'TiN のテスト用フォルダ\n');
-    finder = Number(osa(`tell application "Finder"
+    if (!MANY) {
+      const dir = path.join(TMP, 'TINPLAY-finder');
+      fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'これはテスト用.txt'), 'TiN のテスト用フォルダ\n');
+      finder = Number(osa(`tell application "Finder"
   set w to make new Finder window to (POSIX file "${dir}" as alias)
   return id of w
 end tell`));
-    await place(finder, 4, 520, 320);
-    chrome = spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [`--user-data-dir=${TMP}/chrome`, '--no-first-run', '--no-default-browser-check',
-      `--window-position=${main.x + 200},${main.y + 160}`, '--window-size=620,460', 'data:text/html,<meta charset=utf-8><title>TINPLAY-chrome</title><h1>テスト用 Chrome</h1>'], { stdio: 'ignore' });
-    chr = (await wait('Chrome', w => w.pid === chrome.pid && /TINPLAY-chrome/.test(w.title || ''))).windowNumber;
+      await place(finder, 4, 520, 320);
+      chrome = spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [`--user-data-dir=${TMP}/chrome`, '--no-first-run', '--no-default-browser-check',
+        `--window-position=${main.x + 200},${main.y + 160}`, '--window-size=620,460', 'data:text/html,<meta charset=utf-8><title>TINPLAY-chrome</title><h1>テスト用 Chrome</h1>'], { stdio: 'ignore' });
+      chr = (await wait('Chrome', w => w.pid === chrome.pid && /TINPLAY-chrome/.test(w.title || ''))).windowNumber;
+    }
     if (!await goTo(A)) throw new Error('検証用のデスクトップへ戻れませんでした');
-    const snap = [terms[0], terms[1], terms[2], finder, chr], others = [terms[3]];
+    const snap = MANY ? [...terms] : [terms[0], terms[1], terms[2], finder, chr], others = MANY ? [] : [terms[3]];
     // 窓は最初に別の画面へ出ることがある。検証用のデスクトップに着くまで待つ
     const astray = () => [...snap, ...others].filter(wn => spaceOf(wn) !== A);
     for (let i = 0; i < 20 && astray().length; i++) await sleep(150);
@@ -123,7 +130,7 @@ end tell`));
 
     fs.rmSync(USERDATA, { recursive: true, force: true });
     const env = { ...process.env, TIN_REST_PORT: '37199', TIN_PLAY_KEEP: KEEP ? '1' : '',
-      TIN_PLAY_JOB: JSON.stringify({ snap, others, shots: SHOTS, auto: AUTO, bounds: { x: main.x + 40, y: main.y + 60, width: main.width - 80, height: main.height - 160 } }) };
+      TIN_PLAY_JOB: JSON.stringify({ snap, others, shots: SHOTS, auto: AUTO, many: MANY, bounds: { x: main.x + 40, y: main.y + 60, width: main.width - 80, height: main.height - 160 } }) };
     let out = '';
     await new Promise(resolve => {
       const p = spawn(path.join(REPO, 'node_modules', '.bin', 'electron'), ['.tin-test-wrapper-play.js'], { cwd: REPO, env });
