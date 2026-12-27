@@ -1259,7 +1259,10 @@ let lastRaiseTime = 0;
 // 隠れると操作できないため最前面 ('top') へ上げ、閉じたら通常レベルに戻す。
 function applyStackLevel(ws) {
   if (!ws || !ws.win || ws.win.isDestroyed()) return;
-  const want = (ws._editMode || ws._hasOverlay) ? 'top' : 'normal';
+  // 端末を運んでいる間は最前面にしない。TiN が掴む点 (端末のタイトルバー) を覆い、最後の 1 枚が
+  // 「covered by TiN layer=3」で運べなかった (2026-12-27 実機)。終われば 50ms ループが元へ戻す。
+  const carrying = IS_MAC && spaceCarryActive();
+  const want = !carrying && (ws._editMode || ws._hasOverlay) ? 'top' : 'normal';
   if (ws._stackLevel === want) return;   // 変化時のみ呼ぶ (50ms ループから叩かれるため)
   try {
     if (want === 'top') { ws.win.setAlwaysOnTop(true, 'floating'); ws.win.moveTop(); }
@@ -2412,6 +2415,7 @@ async function withCarry(ws, label, total, fn) {
     try { if (ws.win && !ws.win.isDestroyed()) ws.win.webContents.send('space-carry-progress', data); } catch {}
   };
   const r = await windowOps.exclusive('space-carry:' + label, async () => {
+    applyStackLevel(ws);
     beginStabilize('space-carry:' + label, ws);
     send({ phase: label === 'create' ? 'create' : 'start', total });
     try { return await fn(send); }
@@ -2574,7 +2578,12 @@ ipcMain.handle('get-spaces', event => {
 async function moveDesktop(event, request) {
   const ws = findWorkspace(event.sender);
   if (!ws) return carryError('no-tin-space');
-  if (IS_MAC) return carryWorkspaceToSpace(ws, request);
+  if (IS_MAC) {
+    const r = await carryWorkspaceToSpace(ws, request);
+    // 始める前に止まったときは運搬のログが出ない。画面の通知だけだと、あとから理由が分からない
+    if (!r.ok && r.reason) console.log(`[tin] space-carry refused: ${r.reason} ${JSON.stringify(request)}`);
+    return r;
+  }
   if (request.create || !axHelper?.spacesCapable?.()) return { ok: false, message: '仮想デスクトップ移動を利用できません' };
 
   const externals = snappedCarryList(ws);

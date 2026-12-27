@@ -459,6 +459,55 @@ test('Mission Control: アプリが 2 つ (Terminal と iTerm) なら山ごと�
   assert.deepStrictEqual(st.log.filter(l => l.startsWith('grab')).map(l => l.split(' ').slice(0, 2).join(' ')), ['grab group', 'grab group'], st.log.join(','));
 });
 
+// ── 題名が動く窓が混ざっているとき (2026-12-27 実機) ──
+// 16 枚の山の 1 枚が Codex の承認待ちで、題名の「[ ! ]」と「[ . ]」が 1 秒ごとに入れ替わっていた。
+// 縮小表示の題名と合わず、山全体が 1 枚ずつに落ちて 21 秒かかり、その 1 枚は運べなかった。
+const PILE16 = (title16) => {
+  const wins = [], thumbs = {};
+  for (let i = 1; i <= 16; i++) {
+    wins.push(term(i, 0, { title: i === 16 ? title16 : `proj-${i} — ✳ task — node ◂ claude` }));
+    thumbs[i] = { x: 300 + i * 3, y: 300 + i * 3, w: 130, h: 120 };
+  }
+  return { wins, thumbs };
+};
+const carryPile = async (f, wins, staleTitle, extra = {}) => {
+  const { ax, st, byWn } = f;
+  const stale = (list) => list.map(w => w.windowNumber === 16 ? { ...w, title: staleTitle } : w);
+  return carryToSpace({ ...deps(ax), liveTitles: () => new Map([...liveFrom(byWn)()].map(([wn, t]) => [wn, wn === 16 ? staleTitle : t])),
+    sourceWindows: () => stale(visibleFrom(byWn, st)()) },
+  { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.map(ext), ownWns: [900], ...extra });
+};
+
+test('mcTitleKey: Codex の点滅する印 ([ ! ] / [ . ]) を無視する', () => {
+  assert.strictEqual(mcTitleKey('p — [ ! ] Action Required | q — codex'), mcTitleKey('p — [ . ] Action Required | q — codex'));
+  assert.notStrictEqual(mcTitleKey('p — [1] a'), mcTitleKey('p — [2] a'), '番号などの括弧は残す');
+});
+
+for (const [name, shown, stale] of [
+  ['Codex の印が点滅していても', 'p — [ ! ] Action Required | q — codex', 'p — [ . ] Action Required | q — codex'],
+  ['1 枚の題名がまるごと変わっていても (消去法)', 'p — vim notes.md', 'p — -zsh'],
+]) test(`Mission Control: ${name}、16 枚を山ごと 1 回で運ぶ`, async () => {
+  const { wins, thumbs } = PILE16(shown);
+  const f = fakeMc({ windows: wins, own: [900], thumbs });
+  const r = await carryPile(f, wins, stale);
+  assert.strictEqual(r.ok, true, JSON.stringify(r.failed));
+  assert.ok(wins.every(w => f.byWn.get(w.wn).space === 10));
+  assert.strictEqual(f.st.log.filter(l => l.startsWith('grab')).length, 1, f.st.log.join(','));
+});
+
+test('消去法: 関係ない窓を特定しきれないときは使わない (その窓を運ぶ窓と取り違えない)', () => {
+  const at = (title, i) => ({ title, x: 100 + i * 5, y: 100 + i * 5, w: 100, h: 100 });
+  const ours = [{ wn: 1, title: 'a', app: 'Terminal' }, { wn: 2, title: 'b', app: 'Terminal' }];
+  const safe = new Set(['Terminal']);
+  const pick = (thumbs, others) => chooseMcGroupGrab(thumbs, ours, safe, () => true, new Set(), others);
+  assert.strictEqual(pick([at('a', 0), at('b2', 1)], [])?.size, 2, '残りが 1 対 1 なら運ぶ窓');
+  assert.strictEqual(pick([at('a', 0), at('b2', 1)], null), null, '関係ない窓の一覧が無ければ使わない');
+  assert.strictEqual(pick([at('a', 0), at('x', 1)], [{ title: 'x' }]), null, '関係ない窓の題名と一致');
+  assert.strictEqual(pick([at('a', 0), at('x2', 1)], [{ title: 'x' }]), null, '関係ない窓の題名も変わっている');
+  assert.strictEqual(pick([at('a', 0), at('b2', 1)], [{ title: '' }]), null, '関係ない窓に題名が無い');
+  assert.strictEqual(pick([at('a', 0), at('b2', 1), at('c', 2)], []), null, '正体の分からない縮小表示が多い');
+});
+
 // ── 同じアプリの関係ない窓が混ざっているとき: 一時的にしまって山ごと運ぶ ──
 // 7 枚の山に関係ない窓 1 枚が混ざっている (利用者の実際の画面でよくある形)
 const MIXED = () => {
