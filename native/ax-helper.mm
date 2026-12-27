@@ -1333,53 +1333,91 @@ static PFN_SLSGetWindowTags pfnGetTags() {
     return f;
 }
 
-// hitTestPoint(x, y) → { wn, pid, layer, app } | null
-// その点をクリックしたら受け取る窓 (前から順に見て、クリックを素通しする窓は飛ばす)。
-// 素通しの判定は窓タグの bit 9 (ignoresMouseEvents)。例: Seclitary の全画面の透明な帯。
-// 合成のマウスを押す前に「掴むのは本当に運びたい窓か」を確かめるために使う。
+// hitTestPoint(x, y, overMissionControl?) → { wn, pid, layer, app } | null
+// その点をクリックしたら受け取る窓。合成のマウスを押す前に「掴むのは本当に運びたい窓か」を確かめるために使う。
+// どの窓が受け取るかはウィンドウサーバーに聞く (windowNumberAtPoint)。窓の一覧と枠だけで決めると、
+// メインの画面を丸ごと覆う通知センターの透明な窓 (layer 21、クリックは素通し) に隠れていると誤り、
+// その画面では 1 枚も運べなかった (2026-12-27 実機)。窓タグの bit 9 (ignoresMouseEvents) の窓も飛ばす。
+// Mission Control の表示中 (overMissionControl) は、サーバーは縮小表示ではなく元の位置の窓を答える。
+// 縮小表示を受け持つのは Dock の窓なので、一覧を手前から見て、サーバーの答えた窓か Dock の早い方を返す。
+// 窓 1 枚の CGWindowList の情報 (見えていなくても、デスクトップの窓でも引ける)
+static NSDictionary *windowInfo(uint32_t wid) {
+    const void *ids[1] = { (const void *)(uintptr_t)wid };   // CFNumber ではなく CGWindowID そのもの
+    CFArrayRef arr = CFArrayCreate(NULL, ids, 1, NULL);
+    NSArray *desc = CFBridgingRelease(CGWindowListCreateDescriptionFromArray(arr));
+    CFRelease(arr);
+    return desc.firstObject;
+}
+
+static bool ignoresMouse(uint32_t wid) {
+    PFN_SLSGetWindowTags getTags = pfnGetTags();
+    uint64_t tags = 0;
+    return getTags && getTags(spaceCid(), wid, &tags, 64) == kCGErrorSuccess && ((tags >> 9) & 1);
+}
+
 static napi_value HitTestPoint(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value args[2];
+    size_t argc = 3;
+    napi_value args[3];
     napi_get_cb_info(env, info, &argc, args, NULL, NULL);
     double x = 0, y = 0;
+    bool overMC = false;
     napi_get_value_double(env, args[0], &x);
     napi_get_value_double(env, args[1], &y);
+    if (argc > 2) napi_get_value_bool(env, args[2], &overMC);
     CGPoint p = CGPointMake(x, y);
 
     napi_value result;
     napi_get_null(env, &result);
-    CFArrayRef list = CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
-    if (!list) return result;
-    int cid = spaceCid();
-    PFN_SLSGetWindowTags getTags = pfnGetTags();
-    for (NSDictionary *w in (__bridge NSArray *)list) {
-        int layer = [w[(__bridge NSString *)kCGWindowLayer] intValue];
-        if (layer >= kCGCursorWindowLevel) continue;   // カーソル・システムの最上位は対象外
-        CGRect r;
-        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds], &r)) continue;
-        if (!CGRectContainsPoint(r, p)) continue;
-        if ([w[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0.0) continue;
-        uint32_t wid = [w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
-        if (getTags) {
-            uint64_t tags = 0;
-            if (getTags(cid, wid, &tags, 64) == kCGErrorSuccess && ((tags >> 9) & 1)) continue;
+    NSDictionary *hit = nil;
+    @autoreleasepool {
+        if (!NSApp) NSApplicationLoad();   // Electron では起動済み。node から直接使うとき (試験) だけ要る
+        // Cocoa の座標はメインの画面の左下が原点
+        NSPoint cp = NSMakePoint(p.x, CGDisplayBounds(CGMainDisplayID()).size.height - p.y);
+        NSInteger below = 0;
+        for (int i = 0; i < 64; i++) {
+            NSInteger wid = [NSWindow windowNumberAtPoint:cp belowWindowWithWindowNumber:below];
+            if (wid <= 0) break;
+            below = wid;
+            if (ignoresMouse((uint32_t)wid)) continue;
+            NSDictionary *w = windowInfo((uint32_t)wid);
+            if (!w || [w[(__bridge NSString *)kCGWindowLayer] intValue] >= kCGCursorWindowLevel) continue;
+            hit = w;
+            break;
         }
-        napi_value obj, v;
-        napi_create_object(env, &obj);
-        napi_create_int32(env, (int32_t)wid, &v);
-        napi_set_named_property(env, obj, "wn", v);
-        napi_create_int32(env, [w[(__bridge NSString *)kCGWindowOwnerPID] intValue], &v);
-        napi_set_named_property(env, obj, "pid", v);
-        napi_create_int32(env, layer, &v);
-        napi_set_named_property(env, obj, "layer", v);
-        NSString *owner = w[(__bridge NSString *)kCGWindowOwnerName] ?: @"";
-        napi_create_string_utf8(env, [owner UTF8String], NAPI_AUTO_LENGTH, &v);
-        napi_set_named_property(env, obj, "app", v);
-        result = obj;
-        break;
+        if (!hit || overMC) {
+            // サーバーが答えないときは、点を含むいちばん手前の窓 (素通しの窓は飛ばす) を予備にする
+            NSNumber *server = hit[(__bridge NSString *)kCGWindowNumber];
+            hit = nil;
+            NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
+                kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+            for (NSDictionary *w in list) {
+                if ([w[(__bridge NSString *)kCGWindowLayer] intValue] >= kCGCursorWindowLevel) continue;
+                CGRect r;
+                if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds], &r)) continue;
+                if (!CGRectContainsPoint(r, p)) continue;
+                if ([w[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0.0) continue;
+                if (ignoresMouse([w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue])) continue;
+                if (server && ![w[(__bridge NSString *)kCGWindowNumber] isEqual:server] &&
+                    ![w[(__bridge NSString *)kCGWindowOwnerName] isEqual:@"Dock"]) continue;
+                hit = w;
+                break;
+            }
+        }
+        if (hit) {
+            napi_value obj, v;
+            napi_create_object(env, &obj);
+            napi_create_int32(env, [hit[(__bridge NSString *)kCGWindowNumber] intValue], &v);
+            napi_set_named_property(env, obj, "wn", v);
+            napi_create_int32(env, [hit[(__bridge NSString *)kCGWindowOwnerPID] intValue], &v);
+            napi_set_named_property(env, obj, "pid", v);
+            napi_create_int32(env, [hit[(__bridge NSString *)kCGWindowLayer] intValue], &v);
+            napi_set_named_property(env, obj, "layer", v);
+            NSString *owner = hit[(__bridge NSString *)kCGWindowOwnerName] ?: @"";
+            napi_create_string_utf8(env, [owner UTF8String], NAPI_AUTO_LENGTH, &v);
+            napi_set_named_property(env, obj, "app", v);
+            result = obj;
+        }
     }
-    CFRelease(list);
     return result;
 }
 

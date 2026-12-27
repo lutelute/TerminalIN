@@ -14,7 +14,8 @@ const { occupiedSlots, validSlotIdSet, nextFreeSlot, compactSlots, compactRowsLe
 const { isAllowedRestRequest } = require('./lib/rest-guard');
 const { ABSENT_EVICT_MS, livenessOf, absentVerdict } = require('./lib/snap-liveness');
 const { moveWindowsWorkspace } = require('./lib/windows-desktops');
-const { planCarry, groupCarry, workspaceDesktops, pressDesktop, visibleSpace, carryToSpace, REASON_TEXT: CARRY_REASON_TEXT } = require('./lib/space-carry');
+const { planCarry, groupCarry, workspaceDesktops, pressDesktop, visibleSpace, windowsOnTinSpace,
+  carryToSpace, MAC_TERMINAL_APPS, REASON_TEXT: CARRY_REASON_TEXT } = require('./lib/space-carry');
 const { findRelinkTarget, matchPersistedToLive } = require('./lib/snap-relink');
 const { classifyPlacement, needsRetry, createPlacementIssues } = require('./lib/placement');
 // mac: 置いたあとに読み戻した枠から分かった「はみ出し」(アプリの下限で小さくできない窓)。Windows は win-helper の getMoveIssues
@@ -414,7 +415,7 @@ const DEFAULT_HOTKEYS = {
 // ターミナル系アプリの判定 (workspace.html の TERMINAL_APPS と同期を保つこと)
 // Windows: プロセス名 (拡張子なし) — WindowsTerminal/cmd/powershell/pwsh/conhost 等
 const TERMINAL_APPS = new Set([
-  'Terminal', 'iTerm2', 'iTerm', 'Alacritty', 'Hyper', 'WezTerm', 'Kitty', 'ターミナル', 'Warp',
+  ...MAC_TERMINAL_APPS,
   'WindowsTerminal', 'cmd', 'powershell', 'pwsh', 'conhost', 'OpenConsole', 'mintty',
 ]);
 const DEFAULT_SETTINGS = {
@@ -1293,9 +1294,10 @@ function raiseGroupAboveTin(ws, activeWn) {
   // 上げ終わった端末の上に後から TiN が被さる (実測: 12 窓中 2〜4 窓しか上に残らない)。
   // 反映を待ってから上げる。
   setTimeout(() => {
-    if (!ws.win || ws.win.isDestroyed() || ws.win.isFocused() || !axHelper?.raiseWindows) return;
-    const infos = [...ws.snappedExternals.values()]
+    if (spaceCarryActive() || !ws.win || ws.win.isDestroyed() || ws.win.isFocused() || !axHelper?.raiseWindows) return;
+    const infos = windowsOnTinSpace(axHelper, windowId(ws.win), [...ws.snappedExternals.values()])
       .sort((a, b) => (a.windowNumber === activeWn) - (b.windowNumber === activeWn));
+    if (!infos.length) return;
     const cmds = infos.map(i => ({ windowNumber: i.windowNumber, pid: i.pid, app: i.app, title: i.title }));
     windowOps.raise(cmds)
       .then(n => { if (n < cmds.length) console.log(`[tin] group-raise: ${n}/${cmds.length} raised`); })
@@ -2430,6 +2432,8 @@ async function withCarry(ws, label, total, fn) {
 async function runCarryInner(ws, label, hotkeys, groups, ownWns, target, send) {
   const total = groups.reduce((n, g) => n + g.externals.length, 0);
   const lastValid = groups.findLastIndex(g => g.plan.ok);
+  // ボタン・メニューでは先頭が TiN の移動元。呼び寄せでは本体が既に行き先にある。
+  const home = (label === 'button' || label === 'create') && total ? groups[0].plan.source : 0;
   const t0 = Date.now();
   const sum = { ok: true, target, moved: [], failed: [], tinMoved: 0, endedOn: 0 };
   let base = 0;
@@ -2441,6 +2445,7 @@ async function runCarryInner(ws, label, hotkeys, groups, ownWns, target, send) {
         base += g.externals.length;
         continue;
       }
+      if (home && !g.externals.length) continue;   // 端末が全て別の場所にある。空の組で TiN だけを先に送らない。
       console.log(`[tin] space-carry(${label}) ${g.plan.source}→${g.plan.target} steps=${g.plan.steps} externals=[${g.externals.map(e => e.wn)}]`);
       const r = await carryToSpace({
         ax: axHelper,
@@ -2452,21 +2457,21 @@ async function runCarryInner(ws, label, hotkeys, groups, ownWns, target, send) {
           try { return new Map((axHelper.listWindowsAllSpaces() || []).map(w => [w.windowNumber, w.title || ''])); } catch { return new Map(); }
         },
         // 元のデスクトップで今見えている窓 (山ごと運んでよいかの判定と、関係ない窓が一緒に移っていないかの確認)
-        sourceWindows: () => { try { return axHelper.listWindows() || []; } catch { return []; } },
+        sourceWindows: () => windowOps.list({ fresh: true }),
       }, {
         plan: g.plan, hotkeys, externals: g.externals, ownWns: gi === lastValid ? ownWns : [],
         displayFrame: carryDisplayFrame(ws),
-        // 同じアプリの関係ない窓を運ぶ間だけしまってよいアプリ (しまう→戻すが確実と確かめたターミナル系だけ)
-        hideApps: TERMINAL_APPS,
+        stayTogether: !!home && !sum.moved.length,
       });
       sum.moved.push(...r.moved);
       sum.failed.push(...r.failed);
       sum.tinMoved += r.tinMoved || 0;
       sum.endedOn = r.endedOn;
+      if (r.stayed === false) sum.message = 'ウィンドウを運べず、元のデスクトップへの復帰も確認できませんでした';
       base += g.externals.length;
     }
     // どの group も実行されなかった (全部 plan 失敗 or group 無し) ときも自分の窓は送る
-    if (lastValid < 0 && ownWns.length && axHelper.moveWindowsToSpaceId) {
+    if (!home && lastValid < 0 && ownWns.length && axHelper.moveWindowsToSpaceId) {
       try { axHelper.moveWindowsToSpaceId(ownWns, target); } catch {}
       sum.tinMoved = ownWns.filter(w => spaceOfWn(w) === target).length;
     }
@@ -2476,6 +2481,10 @@ async function runCarryInner(ws, label, hotkeys, groups, ownWns, target, send) {
   }
   const actual = spaceOfWn(windowId(ws.win));
   sum.endedOn = visibleSpace(axHelper, target);
+  if (home && !sum.moved.length && actual === home && sum.endedOn === home) {
+    sum.stayed = true;
+    sum.message ||= 'ウィンドウを 1 枚も運べなかったので、元のデスクトップに留まりました';
+  }
   if (!sum.message && sum.endedOn !== target) sum.message = '移動先のデスクトップを表示できませんでした';
   if (!sum.message && (actual !== target || sum.tinMoved !== ownWns.length)) sum.message = 'TiN または内蔵端末の移動を確認できませんでした';
   sum.ok = !sum.message && sum.failed.length === 0;

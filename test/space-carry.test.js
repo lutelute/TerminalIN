@@ -8,7 +8,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert');
-const { planCarry, groupCarry, workspaceDesktops, pressDesktop, visibleSpace, grabCandidates, carryToSpace, chooseMcGrab, chooseMcGroupGrab, planMcHide, mcClusters, mcIconPoint, pickMcDisplay, mcTitleKey } = require('../lib/space-carry');
+const { planCarry, groupCarry, workspaceDesktops, pressDesktop, visibleSpace, windowsOnTinSpace, grabCandidates, carryToSpace, chooseMcGrab, chooseMcGroupGrab, planMcHide, mcClusters, mcIconPoint, pickMcDisplay, mcTitleKey } = require('../lib/space-carry');
 
 const D = 'disp-1';
 const SPACES = [
@@ -99,12 +99,17 @@ function fakeAx({ spaces = SPACES, active = 3, windows = [], own = [], covers = 
       return here[0] ? { wn: here[0].wn } : null;
     },
     postMouse: (kind, x, y) => {
+      if (kind === 'drag' && st.held) {   // 掴んだ窓はカーソルに付いてくる
+        const w = byWn.get(st.held);
+        w.frame = { ...w.frame, x: w.frame.x + x - st.cursor.x };
+      }
       st.cursor = { x, y };
       if (kind === 'down') {
         st.mouseDown = true;
+        st.log.push('down');
         const hit = ax.hitTestPoint(x, y);
         const w = hit && byWn.get(hit.wn);
-        st.held = w && w.carryable !== false ? w.wn : null;
+        st.held = w && w.carryable !== false && !(w.buttons || []).some(b => inFrame(b, x, y)) ? w.wn : null;
       }
       if (kind === 'up') { st.mouseDown = false; st.held = null; }
     },
@@ -115,7 +120,7 @@ function fakeAx({ spaces = SPACES, active = 3, windows = [], own = [], covers = 
       if (j < 0 || j >= order.length) return;
       st.active = order[j];
       st.log.push(`switch ${st.active}`);
-      if (st.held) byWn.get(st.held).space = st.active;
+      if (st.held && !byWn.get(st.held).slips) byWn.get(st.held).space = st.active;   // slips: 切り替わりで手から離れる
     },
     getCursorPosition: () => ({ ...st.cursor }),
     warpCursor: (x, y) => { st.cursor = { x, y }; st.log.push('warp'); },
@@ -126,6 +131,11 @@ function fakeAx({ spaces = SPACES, active = 3, windows = [], own = [], covers = 
 }
 const HK = { left: { keyCode: 123, modifiers: 0x840000 }, right: { keyCode: 124, modifiers: 0x840000 } };
 const deps = (ax) => ({ ax, sleep: async () => {}, log: () => {} });
+function fakeSleep(t) {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  return async ms => { now += ms; };
+}
 const term = (wn, x, extra = {}) => ({ wn, pid: 500 + wn, space: 3, frame: { x, y: 100, width: 300, height: 300 }, ...extra });
 const ext = (w) => ({ wn: w.wn, pid: w.pid, app: 'Terminal', title: `t${w.wn}` });
 
@@ -144,6 +154,27 @@ test('carryToSpace: 端末 2 枚 + TiN を右隣へ。途中で 1 回だけ戻�
   assert.deepStrictEqual(st.log.filter(l => l.startsWith('switch')), ['switch 10', 'switch 3', 'switch 10']);
   assert.strictEqual(st.log[st.log.length - 1], 'warp');   // カーソルは元の位置へ
   assert.deepStrictEqual(st.cursor, { x: 5, y: 5 });
+});
+
+test('切替キーの方式: ボタンや検索欄を掴んで窓が動かなければ、切り替えずに別の点を掴み直す', async () => {
+  // タイトルバーの右側 (候補の先頭 2 つ) が検索欄の窓。左側なら動かせる
+  const w = term(1, 0, { frame: { x: 0, y: 100, width: 600, height: 300 }, buttons: [{ x: 400, y: 100, width: 200, height: 40 }] });
+  const { ax, st, byWn } = fakeAx({ windows: [w], own: [900] });
+  const plan = planCarry(SPACES, 3, { direction: 1 });
+  const r = await carryToSpace(deps(ax), { plan, hotkeys: HK, externals: [ext(w)], ownWns: [900] });
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  assert.strictEqual(byWn.get(1).space, 10);
+  assert.deepStrictEqual(st.log.filter(l => /down|switch/.test(l)), ['down', 'down', 'down', 'switch 10']);
+});
+
+test('切替キーの方式: どこを掴んでも動かない窓では、画面を切り替えない', async () => {
+  const w = term(1, 0, { carryable: false });
+  const { ax, st } = fakeAx({ windows: [w] });
+  const plan = planCarry(SPACES, 3, { direction: 1 });
+  const r = await carryToSpace(deps(ax), { plan, hotkeys: HK, externals: [ext(w)], stayTogether: true, ownWns: [900] });
+  assert.deepStrictEqual(r.failed.map(f => f.reason), ['not-carried']);
+  assert.ok(!st.log.some(l => l.startsWith('switch')) , st.log.join(','));
+  assert.strictEqual(st.mouseDown, false);
 });
 
 test('carryToSpace: フルスクリーンを挟んだ行き先でも、掴んだまま通過して着く', async () => {
@@ -231,7 +262,8 @@ function fakeMc(opts = {}) {
     mc.open = false; st.active = order[k]; st.log.push(`press ${order[k]}`); return true;
   };
   const baseHit = ax.hitTestPoint;
-  ax.hitTestPoint = (x, y) => {
+  ax.hitTestPoint = (x, y, overMissionControl) => {
+    assert.strictEqual(!!overMissionControl, mc.open, 'Dock を優先するのは MC が開いている間だけ');
     if (!mc.open) return baseHit(x, y);
     for (const o of mc.overlays) if (inR(o, x, y)) return { wn: 91, app: 'KeyCastr', layer: 1000 };
     return { wn: 20, app: 'Dock', layer: 20 };
@@ -267,7 +299,7 @@ function fakeMc(opts = {}) {
     if (kind === 'drag' && y < 20) mc.expanded = true;
     if (kind === 'up') {
       const k = order.findIndex((_, i) => inR(barBtn(i), x, y));
-      if (mc.held && k >= 0 && SPACES.find(s => s.id === order[k]).type === 0) {
+      if (mc.held && !opts.missDrops?.includes(mc.drops + 1) && k >= 0 && SPACES.find(s => s.id === order[k]).type === 0) {
         for (const wn of mc.held) byWn.get(wn).space = order[k];
         // 実機で起きた「1 枚のつもりが関係ない窓まで移った」の再現 (最初のドロップだけ)
         if (opts.strayOnDrop && !mc.strayDone) { mc.strayDone = true; for (const wn of opts.strayOnDrop) byWn.get(wn).space = order[k]; }
@@ -459,6 +491,80 @@ test('Mission Control: アプリが 2 つ (Terminal と iTerm) なら山ごと�
   assert.deepStrictEqual(st.log.filter(l => l.startsWith('grab')).map(l => l.split(' ').slice(0, 2).join(' ')), ['grab group', 'grab group'], st.log.join(','));
 });
 
+test('Mission Control: 次の山は新しい配置を 380ms 空けて再確認。古い配置や動いている間は掴まない', async t => {
+  const sleep = fakeSleep(t);
+  for (const mode of ['stable', 'late', 'unstable']) {
+    const wins = [term(1, 0), term(2, 400), term(3, 800, { app: 'iTerm2' }), term(4, 900, { app: 'iTerm2' })];
+    const thumbs = { ...STACK, 3: { ...STACK[1], x: 800 }, 4: { ...STACK[2], x: 804 } };
+    const { ax, st, mc, byWn } = fakeMc({ windows: wins, thumbs });
+    const snap = ax.mcSnapshot, post = ax.postMouse;
+    let original, up, nextMove, reads = 0;
+    ax.mcSnapshot = () => {
+      const d = snap();
+      if (d && !mc.drops) original = d;
+      if (d && mc.drops === 1 && !nextMove) {
+        reads++;
+        if (mode === 'late' && reads === 1) return original;   // 所属だけ先に反映された
+        if (mode === 'unstable' || (mode === 'late' && reads === 2)) {
+          d[0].windows.forEach(w => { w.x += 50 + reads; });
+        }
+      }
+      return d;
+    };
+    ax.postMouse = (kind, x, y) => {
+      if (mc.open && kind === 'move' && mc.drops === 1) nextMove = Date.now();
+      if (mc.open && kind === 'up' && !mc.drops) up = Date.now();
+      post(kind, x, y);
+    };
+    const r = await carryToSpace({ ax, sleep, sourceWindows: visibleFrom(byWn, st) },
+      { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.map(w => ({ ...ext(w), app: w.app || 'Terminal' })) });
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    if (mode === 'unstable') {
+      assert.strictEqual(nextMove, undefined, '時間切れの枠では押さない');
+      assert.strictEqual(mc.drops, 1);
+    } else {
+      assert.strictEqual(nextMove - up, mode === 'stable' ? 500 : 120 + 60 + 380 + 380);
+      assert.deepStrictEqual(st.log.filter(l => l.startsWith('grab')), ['grab group 1+2', 'grab group 3+4']);
+    }
+  }
+});
+
+test('Mission Control: 山が動かなければ 1 回だけ山ごと再試行。2 度失敗したら個別に運ぶ', async t => {
+  const sleep = fakeSleep(t);
+  for (const missDrops of [[1], [1, 2]]) {
+    const wins = [term(1, 0), term(2, 400)];
+    const { ax, st, byWn } = fakeMc({ windows: wins, thumbs: STACK, missDrops });
+    const r = await carryToSpace({ ax, sleep, sourceWindows: visibleFrom(byWn, st) },
+      { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.map(ext) });
+    assert.strictEqual(r.ok, true);
+    const grabs = st.log.filter(l => l.startsWith('grab'));
+    assert.deepStrictEqual(grabs.slice(0, 2), ['grab group 1+2', 'grab group 1+2']);
+    assert.strictEqual(grabs.length, missDrops.length === 1 ? 2 : 4);
+    if (missDrops.length > 1) assert.match(grabs[2], /^grab [12]$/);
+  }
+});
+
+test('Mission Control: 行き先を押す API がなくても山を運び、閉じて切替キーで移る', async () => {
+  const wins = [term(1, 0), term(2, 400)];
+  const { ax, st, byWn } = fakeMc({ windows: wins, thumbs: STACK });
+  delete ax.mcPressSpace;
+  const r = await carryToSpace({ ...deps(ax), sourceWindows: visibleFrom(byWn, st) },
+    { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.map(ext) });
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(st.log, ['mc open', 'grab group 1+2', 'mc close', 'switch 10', 'warp']);
+});
+
+test('Mission Control: 行き先を押せず切替キーも無効なら、行けない場所へ山だけを送らない', async () => {
+  const wins = [term(1, 0), term(2, 400)];
+  const { ax, st, byWn, mc, ownSpace } = fakeMc({ windows: wins, own: [900], thumbs: STACK });
+  delete ax.mcPressSpace;
+  const r = await carryToSpace({ ...deps(ax), sourceWindows: visibleFrom(byWn, st) },
+    { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: {}, externals: wins.map(ext), ownWns: [900], stayTogether: true });
+  assert.strictEqual(r.stayed, true);
+  assert.strictEqual(ownSpace.get(900), 3);
+  assert.strictEqual(mc.drops, 0);
+});
+
 // ── 題名が動く窓が混ざっているとき (2026-12-27 実機) ──
 // 16 枚の山の 1 枚が Codex の承認待ちで、題名の「[ ! ]」と「[ . ]」が 1 秒ごとに入れ替わっていた。
 // 縮小表示の題名と合わず、山全体が 1 枚ずつに落ちて 21 秒かかり、その 1 枚は運べなかった。
@@ -503,9 +609,21 @@ test('消去法: 関係ない窓を特定しきれないときは使わない (�
   assert.strictEqual(pick([at('a', 0), at('b2', 1)], [])?.size, 2, '残りが 1 対 1 なら運ぶ窓');
   assert.strictEqual(pick([at('a', 0), at('b2', 1)], null), null, '関係ない窓の一覧が無ければ使わない');
   assert.strictEqual(pick([at('a', 0), at('x', 1)], [{ title: 'x' }]), null, '関係ない窓の題名と一致');
+  assert.strictEqual(pick([at('a', 0), at('b', 1)], [{ title: 'a' }]), null, '同名の別窓があり、縮小表示が 1 枚足りない');
   assert.strictEqual(pick([at('a', 0), at('x2', 1)], [{ title: 'x' }]), null, '関係ない窓の題名も変わっている');
   assert.strictEqual(pick([at('a', 0), at('b2', 1)], [{ title: '' }]), null, '関係ない窓に題名が無い');
   assert.strictEqual(pick([at('a', 0), at('b2', 1), at('c', 2)], []), null, '正体の分からない縮小表示が多い');
+});
+
+test('消去法: 同じ題名の端末のうち 1 枚だけが改題。枚数とアプリの安全を確認できたときだけ山ごと運ぶ', () => {
+  const thumbs = [{ ...STACK[1], title: 'shell' }, { ...STACK[2], title: 'editor' }];
+  const ours = [1, 2].map(wn => ({ wn, title: 'shell', app: 'Terminal' }));
+  const pick = others => chooseMcGroupGrab(thumbs, ours, new Set(['Terminal']), () => true, new Set(), others);
+  assert.strictEqual(pick([])?.size, 2);
+  assert.strictEqual(pick([{ title: 'editor' }]), null);
+  assert.strictEqual(pick([{ title: 'other' }]), null);
+  ours[1].app = 'Finder';
+  assert.strictEqual(pick([]), null, 'どちらが改題したか分からないので、片方でも安全でなければ掴まない');
 });
 
 // ── 同じアプリの関係ない窓が混ざっているとき: 一時的にしまって山ごと運ぶ ──
@@ -538,11 +656,28 @@ test('Mission Control: 山に関係ない窓が混ざっていたら一時的に
   assert.strictEqual(st.active, 10);
 });
 
-test('Mission Control: しまえなかった窓があれば山ごとは使わず 1 枚ずつ (関係ない窓は動かない・しまった窓は戻す)', async () => {
+test('Mission Control: 片方のアプリで最小化に失敗しても、成功したアプリは一斉に運ぶ', async t => {
+  const wins = Array.from({ length: 7 }, (_, i) => term(i + 1, 0, { app: i < 4 ? 'Terminal' : 'iTerm2' }));
+  const thumbs = { ...STACK, 4: STACK[1], 5: { ...STACK[1], x: 800 }, 6: { ...STACK[2], x: 804 }, 7: { ...STACK[3], x: 1100 } };
+  const { ax, st, byWn } = fakeMc({ windows: wins, thumbs, stuckMinimize: [7] });
+  const set = ax.setWindowsMinimized;
+  ax.setWindowsMinimized = (cmds, m, detail) => {
+    const n = set(cmds, m);
+    return detail ? cmds.map(c => c.windowNumber === 7 ? -2 : 0) : n;
+  };
+  const externals = wins.filter(w => w.wn !== 4 && w.wn !== 7).map(w => ({ ...ext(w), app: w.app }));
+  const r = await carryToSpace({ ax, sleep: fakeSleep(t), sourceWindows: visibleFrom(byWn, st) },
+    { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals });
+  assert.ok(r.ok, JSON.stringify(r));
+  assert.deepStrictEqual(st.log.filter(l => l.startsWith('grab group')), ['grab group 1+2+3']);
+  assert.deepStrictEqual([4, 7].map(wn => byWn.get(wn).space), [3, 3]);
+});
+
+test('Mission Control: しまえなかった窓があれば山ごとは使わず 1 枚ずつ (関係ない窓は動かない・しまった窓は戻す)', async t => {
   const { wins, thumbs, ours } = MIXED();
   const { ax, st, byWn } = fakeMc({ windows: wins, own: [], thumbs: { ...thumbs, 8: { x: 1000, y: 600, w: 130, h: 120 } }, stuckMinimize: [8] });
   const plan = planCarry(SPACES, 3, { direction: 1 });
-  const r = await carryToSpace({ ...deps(ax), liveTitles: liveFrom(byWn), sourceWindows: visibleFrom(byWn, st) },
+  const r = await carryToSpace({ ax, sleep: fakeSleep(t), liveTitles: liveFrom(byWn), sourceWindows: visibleFrom(byWn, st) },
     { plan, hotkeys: HK, externals: ours.map(ext), ownWns: [] });
   assert.strictEqual(byWn.get(8).space, 3, st.log.join(','));
   assert.ok(!st.log.some(l => l.startsWith('grab group')), st.log.join(','));
@@ -563,7 +698,7 @@ test('Mission Control: 運び切れずに元のデスクトップに留まると
   assert.ok(st.log.indexOf('unhide 8') > st.log.lastIndexOf('mc close'), 'Mission Control を閉じてから戻す: ' + st.log.join(','));
 });
 
-test('planMcHide: しまうと速くなるときだけ、許したアプリの関係ない窓をしまう', () => {
+test('planMcHide: 2 枚以上なら少し遅くても一斉に。許したアプリだけをしまう', () => {
   const vis = (list) => list.map(([wn, app, title]) => ({ windowNumber: wn, pid: 100 + wn, app, title }));
   const ours = (list) => list.map(([wn, app, title]) => ({ wn, app, title }));
   const n = (k, app = 'T') => Array.from({ length: k }, (_, i) => [i + 1, app, `t${i + 1}`]);
@@ -571,11 +706,18 @@ test('planMcHide: しまうと速くなるときだけ、許したアプリの�
   let h = planMcHide(vis([...n(4), [8, 'T', 'x'], [9, 'Safari', 'y']]), four);
   assert.deepStrictEqual(h.wins.map(w => w.windowNumber), [8], '4 枚 + 関係ない 1 枚はしまう。別のアプリの窓はしまわない');
   assert.deepStrictEqual([...h.apps], ['T']);
-  assert.deepStrictEqual(planMcHide(vis([...n(3), [8, 'T', 'x']]), ours(n(3))).wins, [], '3 枚 + 1 枚は 1 枚ずつと変わらない');
+  for (const k of [2, 3]) {
+    assert.deepStrictEqual(planMcHide(vis([...n(k), [8, 'T', 'x']]), ours(n(k))).wins.map(w => w.windowNumber),
+      [8], k + ' 枚 + 1 枚は 2.5 秒の許容内なので山ごと');
+  }
+  assert.deepStrictEqual(planMcHide(vis([...n(1), [8, 'T', 't1']]), ours(n(1))).wins, [], '1 枚では一斉に運ぶ利点がない');
+  assert.deepStrictEqual(planMcHide(vis([...n(2), [8, 'T', 'x'], [9, 'T', 'y']]), ours(n(2))).wins, [], '2 枚 + 2 枚は許容外');
   assert.deepStrictEqual(planMcHide(vis([...n(2), [8, 'T', 'x'], [9, 'T', 'y'], [10, 'T', 'z'], [11, 'T', 'w']]), ours(n(2))).wins, [],
     '2 枚 + 関係ない 4 枚はしまわない (しまうほうが遅い)');
   h = planMcHide(vis([...n(2), [8, 'T', 't1']]), ours(n(2)));
-  assert.deepStrictEqual(h.wins.map(w => w.windowNumber), [8], '見分けられない題名の窓があれば 2 枚でもしまう (切替キーより速い)');
+  assert.deepStrictEqual(h.wins.map(w => w.windowNumber), [8], '同名の窓も、しまってから山ごと運ぶ');
+  assert.strictEqual(planMcHide(vis([...n(2), [8, 'T', 't1'], [9, 'T', 'y']]), ours(n(2))).wins.length, 2,
+    '2 枚 + 2 枚でも、同名の窓を切替キーで運ぶ時間を差し引くと許容内');
   assert.strictEqual(planMcHide(vis([...n(7), [20, 'T', 'a'], [21, 'T', 'b'], [22, 'T', 'c'], [23, 'T', 'd']]), ours(n(7))).wins.length, 4, '7 枚なら 4 枚までしまう');
   assert.deepStrictEqual(planMcHide(vis([...n(7), ...Array.from({ length: 5 }, (_, i) => [20 + i, 'T', 'z'])]), ours(n(7))).wins, [], '7 枚 + 5 枚はしまわない');
   assert.deepStrictEqual(planMcHide(vis([...n(13), ...Array.from({ length: 9 }, (_, i) => [30 + i, 'T', 'z'])]), ours(n(13))).wins, [], '多すぎる (MC_HIDE_MAX 超)');
@@ -598,15 +740,90 @@ test('Mission Control: 最小化ができない環境 (古い addon) では今�
   assert.strictEqual(byWn.get(8).space, 3);
 });
 
-test('Mission Control: 2 枚 + 関係ない窓 1 枚はしまわず 1 枚ずつ (しまっても速くならない)', async () => {
-  const wins = [term(1, 0), term(2, 400), term(7, 800, { title: 'not-mine' })];
-  const { ax, st, byWn } = fakeMc({ windows: wins, own: [], thumbs: { 1: STACK[1], 2: STACK[2], 7: STACK[3] } });
+for (const count of [2, 3]) test(`Mission Control: ${count} 枚 + 1 枚は少し遅くても山ごと 1 回。元の画面で戻してから切り替える`, async () => {
+  const ours = [term(1, 0), term(2, 400), term(3, 800)].slice(0, count);
+  const wins = [...ours, term(7, 800, { title: 'not-mine' })];
+  const { ax, st, mc, byWn, ownSpace } = fakeMc({ windows: wins, own: [900], thumbs: { ...STACK, 7: STACK[3] } });
   const plan = planCarry(SPACES, 3, { direction: 1 });
-  const r = await carryToSpace({ ...deps(ax), liveTitles: liveFrom(byWn), sourceWindows: visibleFrom(byWn, st) },
-    { plan, hotkeys: HK, externals: [ext(wins[0]), ext(wins[1])], ownWns: [] });
+  const r = await carryToSpace({ ...deps(ax), liveTitles: liveFrom(byWn), sourceWindows: async () => visibleFrom(byWn, st)() },
+    { plan, hotkeys: HK, externals: ours.map(ext), ownWns: [900], stayTogether: true });
   assert.strictEqual(r.ok, true, JSON.stringify(r));
-  assert.ok(!st.log.some(l => l.startsWith('hide') || l.startsWith('grab group')), st.log.join(','));
+  assert.strictEqual(mc.drops, 1);
+  assert.deepStrictEqual(st.log, ['hide 7', 'mc open', 'grab group ' + ours.map(w => w.wn).join('+'),
+    'mc close', 'unhide 7', 'switch 10', 'warp']);
+  assert.strictEqual(ownSpace.get(900), 10);
+  assert.ok(ours.every(w => byWn.get(w.wn).space === 10));
+  assert.strictEqual(byWn.get(7).minimized, false);
   assert.strictEqual(byWn.get(7).space, 3);
+});
+
+test('Mission Control: 保存時のアプリ名が古くても窓番号と PID で現在のターミナルの山を運ぶ', async () => {
+  const wins = [1, 2, 3].map(wn => term(wn, 0, { app: 'ターミナル' }));
+  const { ax, st, byWn } = fakeMc({ windows: wins, thumbs: STACK });
+  const r = await carryToSpace({ ...deps(ax), sourceWindows: visibleFrom(byWn, st) },
+    { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.slice(0, 2).map(ext) });
+  assert.ok(r.ok);
+  assert.ok(st.log.includes('grab group 1+2'));
+  assert.strictEqual(byWn.get(3).space, 3);
+});
+
+test('Mission Control: 同名の別窓をしまえたときだけ、残った 2 枚をまとめて運ぶ', async () => {
+  const wins = [term(1, 0), term(2, 400), term(3, 800, { title: 't1' })];
+  const { ax, st, byWn } = fakeMc({ windows: wins, thumbs: STACK });
+  const r = await carryToSpace({ ...deps(ax), sourceWindows: visibleFrom(byWn, st) },
+    { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.slice(0, 2).map(ext) });
+  assert.ok(r.ok);
+  assert.ok(st.log.includes('grab group 1+2'));
+  assert.strictEqual(byWn.get(3).space, 3);
+});
+
+test('Mission Control: 2+4、Finder、最小化を無効にした場合はしまわず、関係ない窓を残す', async () => {
+  for (const [app, count, hideOthers] of [['Terminal', 4, true], ['Finder', 1, true], ['Terminal', 1, false]]) {
+    const wins = Array.from({ length: 2 + count }, (_, i) => term(i + 1, 0, { app }));
+    const { ax, st, byWn } = fakeMc({ windows: wins, thumbs: { 1: STACK[1], 2: STACK[2] } });
+    const r = await carryToSpace({ ...deps(ax), sourceWindows: visibleFrom(byWn, st) },
+      { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.slice(0, 2).map(w => ({ ...ext(w), app })), hideOthers });
+    assert.ok(r.ok, JSON.stringify(r));
+    assert.ok(!st.log.some(l => l.startsWith('hide') || l.startsWith('grab group')), st.log.join(','));
+    assert.ok(wins.slice(2).every(w => byWn.get(w.wn).space === 3));
+  }
+});
+
+test('Mission Control: 最小化のあとに一覧が取れない、別の窓が増えた、時間切れでも残っている場合は山を掴まない', async t => {
+  const sleep = fakeSleep(t);
+  for (const mode of ['error', 'empty', 'new', 'timeout', 'unconfirmed']) {
+    const wins = [term(1, 0), term(2, 400), term(7, 800)];
+    const { ax, st, byWn } = fakeMc({ windows: wins, thumbs: { 1: STACK[1], 2: STACK[2] },
+      stuckMinimize: mode === 'timeout' ? [7] : [] });
+    const set = ax.setWindowsMinimized;
+    ax.setWindowsMinimized = (cmds, m) => {
+      if (mode === 'timeout' && m) sleep(2000);
+      if (mode === 'new' && m) byWn.set(8, term(8, 1000));
+      if (mode === 'unconfirmed' && m) { set(cmds, m); return 0; }
+      return set(cmds, m);
+    };
+    const sourceWindows = () => {
+      if (byWn.get(7).minimized && mode === 'error') throw new Error('list failed');
+      if (byWn.get(7).minimized && mode === 'empty') return [];
+      return visibleFrom(byWn, st)();
+    };
+    const r = await carryToSpace({ ax, sleep, sourceWindows },
+      { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.slice(0, 2).map(ext) });
+    assert.ok(r.ok, JSON.stringify(r));
+    assert.ok(!st.log.some(l => l.startsWith('grab group')), mode + ': ' + st.log.join(','));
+    assert.strictEqual(byWn.get(7).space, 3);
+    if (mode === 'new') assert.strictEqual(byWn.get(8).space, 3);
+  }
+});
+
+test('Mission Control: 開く処理で例外が出ても、しまった窓は元のデスクトップで戻す', async () => {
+  const wins = [term(1, 0), term(2, 400), term(3, 800)];
+  const { ax, st, byWn } = fakeMc({ windows: wins, thumbs: STACK });
+  ax.mcToggle = () => { throw new Error('toggle failed'); };
+  await assert.rejects(carryToSpace({ ...deps(ax), sourceWindows: visibleFrom(byWn, st) },
+    { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.slice(0, 2).map(ext) }), /toggle failed/);
+  assert.deepStrictEqual(st.log, ['hide 3', 'unhide 3', 'warp']);
+  assert.strictEqual(byWn.get(3).space, 3);
 });
 
 test('Mission Control: しまうのが効かなかった窓は 1 回だけやり直して戻す', async () => {
@@ -651,6 +868,24 @@ test('Mission Control: 関係ない窓まで移ったら Mission Control をや�
   assert.strictEqual(st.active, 10);
   assert.strictEqual(st.log.filter(l => l.startsWith('grab ') && !l.startsWith('grab group')).length, 1, 'MC で掴むのは 1 回だけ: ' + st.log.join(','));
   assert.strictEqual(r.ok, true, JSON.stringify(r));
+});
+
+test('stayTogether: 関係ない窓だけが移った場合も、回収してから元のデスクトップに留まる', async t => {
+  const wins = [term(1, 0), term(7, 800)];
+  const { ax, st, byWn, ownSpace, mc } = fakeMc({ windows: wins, own: [900], strayOnDrop: [7],
+    covers: [{ wn: 84, space: 3, frame: { x: 0, y: 90, width: 320, height: 40 } }] });
+  const post = ax.postMouse;
+  ax.postMouse = (kind, x, y) => {
+    post(kind, x, y);
+    if (mc.open && kind === 'up') byWn.get(1).space = 3;
+  };
+  const r = await carryToSpace({ ax, sleep: fakeSleep(t), sourceWindows: visibleFrom(byWn, st) },
+    { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: [ext(wins[0])], ownWns: [900], stayTogether: true });
+  assert.strictEqual(r.stayed, true);
+  assert.deepStrictEqual(r.failed.map(f => f.reason), ['covered']);
+  assert.ok(st.log.includes('raise 7'));
+  assert.strictEqual(byWn.get(7).space, 3);
+  assert.strictEqual(ownSpace.get(900), 3);
 });
 
 test('Mission Control: 途中で Mission Control が閉じたら開き直して続ける (切替キーの方式に回さない)', async () => {
@@ -752,6 +987,76 @@ test('別画面がアクティブで切替キーが無効でも、内蔵端末�
   assert.strictEqual(f.ownSpace.get(900), 90);
   assert.strictEqual(f.ownSpace.get(901), 90);
   assert.ok(!f.st.log.some(l => l.startsWith('switch')));
+});
+
+test('1 枚も運べなかったら TiN も送らず、元のデスクトップに留まる (一部でも運べたら TiN も行く)', async () => {
+  const wins = [term(1, 0), term(2, 400)];
+  const all = [{ wn: 84, space: 3, frame: { x: 0, y: 0, width: 1512, height: 982 } }];
+  const one = [{ wn: 77, space: 3, frame: { x: 0, y: 90, width: 320, height: 40 } }];
+  const plan = planCarry(SPACES, 3, { direction: 1 });
+  for (const [covers, space, stayed] of [[all, 3, true], [one, 10, undefined]]) {
+    const { ax, ownSpace } = fakeAx({ windows: wins.map(w => ({ ...w })), own: [900], covers });
+    const r = await carryToSpace(deps(ax), { plan, hotkeys: HK, externals: wins.map(ext), ownWns: [900], stayTogether: true });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.stayed, stayed);
+    assert.strictEqual(r.endedOn, space);
+    assert.strictEqual(ownSpace.get(900), space);
+  }
+});
+
+test('group-raise: 窓の所属が別・不明・取得失敗なら上げない。TiN と同じ場所の窓の順序を保つ', () => {
+  const { ax, ownSpace } = fakeAx({ windows: [term(1, 0), term(2, 0, { space: 10 }), term(3, 0)], own: [900] });
+  const infos = [3, 4, 2, 1].map(windowNumber => ({ windowNumber }));
+  const pick = () => windowsOnTinSpace(ax, 900, infos).map(i => i.windowNumber);
+  assert.deepStrictEqual(pick(), [3, 1]);
+  ownSpace.set(900, 0);
+  assert.deepStrictEqual(pick(), []);
+  ax.getSpaceForWindows = () => { throw new Error('cannot read'); };
+  assert.deepStrictEqual(pick(), []);
+});
+
+test('stayTogether: 切替後に 1 枚も着いていなければ、先に送った TiN と内蔵端末も戻す', async () => {
+  const wins = [term(1, 0), term(2, 400)];
+  const { ax, st, byWn, ownSpace } = fakeMc({ windows: wins, own: [900, 901, 902], thumbs: STACK });
+  ownSpace.set(902, 20);   // 元々別の場所にある内蔵端末は復帰時にそこへ戻す
+  const press = ax.mcPressSpace;
+  ax.mcPressSpace = (...args) => {
+    assert.strictEqual(ownSpace.get(900), 10, '通常通り切替前に TiN は到着している');
+    for (const w of byWn.values()) w.space = 3;
+    return press(...args);
+  };
+  const r = await carryToSpace({ ...deps(ax), sourceWindows: visibleFrom(byWn, st) },
+    { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.map(ext), ownWns: [900, 901, 902], stayTogether: true });
+  assert.strictEqual(r.stayed, true);
+  assert.strictEqual(r.endedOn, 3);
+  assert.strictEqual(r.tinMoved, 0);
+  assert.deepStrictEqual(r.failed.map(f => f.reason), ['not-arrived', 'not-arrived']);
+  assert.deepStrictEqual([...ownSpace.values()], [3, 3, 20]);
+});
+
+test('stayTogether: 最後の運搬元が TiN の元の場所と違っても、全滅時は TiN の画面に戻る', async () => {
+  const wins = [term(1, 0, { space: 10 })];
+  const { ax, ownSpace, st } = fakeMc({ windows: wins, active: 10, own: [900, 901],
+    covers: [{ wn: 84, space: 10, frame: { x: 0, y: 0, width: 1512, height: 982 } }] });
+  ownSpace.set(900, 3);
+  ax.getSpacesList = () => SPACES.map(s => ({ ...s, isVisible: s.id === st.active }));
+  const r = await carryToSpace(deps(ax), { plan: planCarry(SPACES, 10, { direction: 1 }), hotkeys: HK,
+    externals: wins.map(ext), ownWns: [900, 901], stayTogether: true, useMissionControl: false,
+    displayFrame: { x: 0, y: 0, width: 1512, height: 982 } });
+  assert.strictEqual(r.stayed, true);
+  assert.strictEqual(r.endedOn, 3);
+  assert.deepStrictEqual([...ownSpace.values()], [3, 10], '元々離れていた内蔵端末も動かさない');
+});
+
+test('stayTogether: 切り替わりで手から離れて画面だけが移り、戻れないときは留まれたと報告しない', async () => {
+  const wins = [term(1, 0, { slips: true })];
+  const { ax, ownSpace } = fakeAx({ windows: wins, own: [900] });
+  const r = await carryToSpace(deps(ax), { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: { right: HK.right },
+    externals: wins.map(ext), ownWns: [900], stayTogether: true });
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.stayed, false);
+  assert.strictEqual(r.endedOn, 10);
+  assert.strictEqual(ownSpace.get(900), 3);
 });
 
 test('切替失敗は成功にせず、まだ移動していない本体を見えない場所へ送らない', async () => {
