@@ -13,7 +13,9 @@ const autoSnap = require('./auto-snap');
 const { occupiedSlots, validSlotIdSet, nextFreeSlot, compactSlots, compactRowsLeft, computeSlotBounds } = require('./lib/layout');
 const { isAllowedRestRequest } = require('./lib/rest-guard');
 const { ABSENT_EVICT_MS, livenessOf, absentVerdict } = require('./lib/snap-liveness');
-const { planCarry, carryToSpace, REASON_TEXT: CARRY_REASON_TEXT } = require('./lib/space-carry');
+const { moveWindowsWorkspace } = require('./lib/windows-desktops');
+const { planCarry, groupCarry, workspaceDesktops, pressDesktop, visibleSpace, windowsOnTinSpace,
+  carryToSpace, MAC_TERMINAL_APPS, REASON_TEXT: CARRY_REASON_TEXT } = require('./lib/space-carry');
 const { findRelinkTarget, matchPersistedToLive } = require('./lib/snap-relink');
 const { classifyPlacement, needsRetry, createPlacementIssues } = require('./lib/placement');
 // mac: 置いたあとに読み戻した枠から分かった「はみ出し」(アプリの下限で小さくできない窓)。Windows は win-helper の getMoveIssues
@@ -165,59 +167,6 @@ async function initPtyDaemon() {
     console.warn('[tin] pty daemon unavailable — using in-process ptys (no persistence):', e && e.message);
   }
 }
-
-// ── yabai 統合: Space 移動 ──
-// yabai の window id = CGWindowID のため直接使用可能。
-// SIP 部分無効 + `sudo yabai --load-sa` が必要。
-let _yabaiPath = null;
-function getYabaiPath() {
-  if (_yabaiPath !== null) return _yabaiPath;
-  // yabai は macOS 専用。Windows/Linux では探索しない。
-  if (process.platform !== 'darwin') { _yabaiPath = ''; return _yabaiPath; }
-  try {
-    _yabaiPath = execSync('which yabai', { timeout: 2000 }).toString().trim();
-  } catch { _yabaiPath = ''; }
-  return _yabaiPath;
-}
-
-async function yabaiIsRunning() {
-  const p = getYabaiPath();
-  if (!p) return false;
-  try {
-    await execAsync(`${p} -m query --windows`, { timeout: 2000 });
-    return true;
-  } catch { return false; }
-}
-
-// yabai scripting addition (SA) の有効状態を確認
-// SA なしだと window --space 操作が偽成功するため、実際に移動するか検証する
-let _yabaiSACache = null; // { active: bool, checkedAt: number }
-async function checkYabaiSA() {
-  const now = Date.now();
-  if (_yabaiSACache && now - _yabaiSACache.checkedAt < 30000) return _yabaiSACache.active;
-
-  const p = getYabaiPath();
-  if (!p) { _yabaiSACache = { active: false, checkedAt: now }; return false; }
-  try {
-    // SA 確認: query --spaces は SA なしだと失敗する
-    const { stdout } = await execAsync(`${p} -m query --spaces`, { timeout: 2000 });
-    const spaces = JSON.parse(stdout);
-    const active = Array.isArray(spaces) && spaces.length > 0;
-    _yabaiSACache = { active, checkedAt: now };
-    console.log(`[tin] yabai SA check: ${active ? 'ACTIVE' : 'INACTIVE'}`);
-    return active;
-  } catch {
-    _yabaiSACache = { active: false, checkedAt: now };
-    return false;
-  }
-}
-
-ipcMain.handle('get-yabai-sa-status', async () => {
-  const p = getYabaiPath();
-  const running = p ? await yabaiIsRunning() : false;
-  const saActive = running ? await checkYabaiSA() : false;
-  return { yabaiPath: p || null, running, saActive };
-});
 
 ipcMain.handle('show-message', (_event, { message }) => {
   dialog.showMessageBox({ type: 'info', message, buttons: ['OK'] });
@@ -397,57 +346,6 @@ ipcMain.on('win-resize-end', (event) => {
   if (ws) { ws._winManip = false; retileAll(ws).catch(() => {}); }
 });
 
-// yabai で windowNumbers を next/prev Space に移動。
-// 成功した wn のリストを返す。
-// yabai で Space 移動を試みる。
-// yabai は SA 未ロード時に exit 0 を返しても実際には移動しない場合があるため、
-// getSpaceForWindows で移動を検証し、失敗した wn を返り値から除外する。
-async function moveWindowsViaYabai(windowNumbers, direction, targetSpaceId) {
-  const p = getYabaiPath();
-  if (!p || !windowNumbers.length) return [];
-
-  // まず絶対 Space インデックスを取得（ラップアラウンドと検証に使用）
-  let targetYabaiIndex = null;
-  try {
-    const { stdout } = await execAsync(`${p} -m query --spaces`, { timeout: 2000 });
-    const spaces = JSON.parse(stdout);
-    const currentIdx = spaces.findIndex(s => s['has-focus'] || s.focused || s['is-visible']);
-    if (currentIdx >= 0) {
-      const targetIdx = ((currentIdx + direction) + spaces.length) % spaces.length;
-      targetYabaiIndex = spaces[targetIdx].index;
-    }
-  } catch {}
-
-  const spaceArg = targetYabaiIndex != null
-    ? String(targetYabaiIndex)                       // 絶対インデックス（ラップアラウンド対応）
-    : (direction > 0 ? 'next' : 'prev');
-
-  const attempted = [];
-  await Promise.all(windowNumbers.map(async wn => {
-    try {
-      await execAsync(`${p} -m window ${wn} --space ${spaceArg}`, { timeout: 3000 });
-      attempted.push(wn);
-    } catch (e) {
-      console.log(`[tin] yabai wn=${wn} --space ${spaceArg} failed: ${e.stderr?.trim() || e.message}`);
-    }
-  }));
-
-  if (attempted.length === 0) return [];
-
-  // SA 未ロード時の偽陽性を排除: getSpaceForWindows で実際の移動を検証
-  if (axHelper && axHelper.getSpaceForWindows && targetSpaceId) {
-    const actualSpaces = axHelper.getSpaceForWindows(attempted);
-    const verified = actualSpaces
-      .filter(s => Number(s.spaceId) === Number(targetSpaceId))
-      .map(s => s.wn);
-    const fake = attempted.filter(wn => !verified.includes(wn));
-    if (fake.length > 0)
-      console.log(`[tin] yabai偽陽性検出: wn=[${fake}] は実際には移動していない → CGS fallback`);
-    return verified;
-  }
-  return attempted;
-}
-
 // 非同期 osascript 実行。execSync だと main process が完全にブロックされ
 // sidebar のドラッグ/クリックが最大数秒フリーズする (macOS Automation 権限
 // チェック中に osascript がブロックするため特に顕著)。execFile はコマンドを
@@ -517,7 +415,7 @@ const DEFAULT_HOTKEYS = {
 // ターミナル系アプリの判定 (workspace.html の TERMINAL_APPS と同期を保つこと)
 // Windows: プロセス名 (拡張子なし) — WindowsTerminal/cmd/powershell/pwsh/conhost 等
 const TERMINAL_APPS = new Set([
-  'Terminal', 'iTerm2', 'iTerm', 'Alacritty', 'Hyper', 'WezTerm', 'Kitty', 'ターミナル', 'Warp',
+  ...MAC_TERMINAL_APPS,
   'WindowsTerminal', 'cmd', 'powershell', 'pwsh', 'conhost', 'OpenConsole', 'mintty',
 ]);
 const DEFAULT_SETTINGS = {
@@ -1362,7 +1260,10 @@ let lastRaiseTime = 0;
 // 隠れると操作できないため最前面 ('top') へ上げ、閉じたら通常レベルに戻す。
 function applyStackLevel(ws) {
   if (!ws || !ws.win || ws.win.isDestroyed()) return;
-  const want = (ws._editMode || ws._hasOverlay) ? 'top' : 'normal';
+  // 端末を運んでいる間は最前面にしない。TiN が掴む点 (端末のタイトルバー) を覆い、最後の 1 枚が
+  // 「covered by TiN layer=3」で運べなかった (2026-12-27 実機)。終われば 50ms ループが元へ戻す。
+  const carrying = IS_MAC && spaceCarryActive();
+  const want = !carrying && (ws._editMode || ws._hasOverlay) ? 'top' : 'normal';
   if (ws._stackLevel === want) return;   // 変化時のみ呼ぶ (50ms ループから叩かれるため)
   try {
     if (want === 'top') { ws.win.setAlwaysOnTop(true, 'floating'); ws.win.moveTop(); }
@@ -1393,9 +1294,10 @@ function raiseGroupAboveTin(ws, activeWn) {
   // 上げ終わった端末の上に後から TiN が被さる (実測: 12 窓中 2〜4 窓しか上に残らない)。
   // 反映を待ってから上げる。
   setTimeout(() => {
-    if (!ws.win || ws.win.isDestroyed() || ws.win.isFocused() || !axHelper?.raiseWindows) return;
-    const infos = [...ws.snappedExternals.values()]
+    if (spaceCarryActive() || !ws.win || ws.win.isDestroyed() || ws.win.isFocused() || !axHelper?.raiseWindows) return;
+    const infos = windowsOnTinSpace(axHelper, windowId(ws.win), [...ws.snappedExternals.values()])
       .sort((a, b) => (a.windowNumber === activeWn) - (b.windowNumber === activeWn));
+    if (!infos.length) return;
     const cmds = infos.map(i => ({ windowNumber: i.windowNumber, pid: i.pid, app: i.app, title: i.title }));
     windowOps.raise(cmds)
       .then(n => { if (n < cmds.length) console.log(`[tin] group-raise: ${n}/${cmds.length} raised`); })
@@ -2400,9 +2302,13 @@ ipcMain.handle('save-settings', (_event, newSettings) => {
 ipcMain.handle('retile-now', async (event) => {
   const ws = findWorkspace(event.sender);
   if (!ws) return { ok: false };
+  if (spaceCarryActive()) return { ok: false, reason: 'busy' };
   if (IS_MAC && typeof axHelper?.postHotkey === 'function') {
     const g = await gatherSnappedToTin(ws, 'retile');
     if (g && !g.nothing && ws.win && !ws.win.isDestroyed()) ws.win.webContents.send('space-carry-result', g);
+    // 呼び寄せのあとに別画面のアクティブ Space へ送り直さない。
+    await retileAll(ws);
+    return g;
   }
   const cmds = [];
   const wns = [];
@@ -2418,8 +2324,7 @@ ipcMain.handle('retile-now', async (event) => {
     try { axHelper.setWindowSticky(wns, true); } catch (e) { console.warn('[tin] retile setSticky(true) failed:', e?.message || e); }
   }
   // snapped ウィンドウ + このワークスペースの TiN 全ウィンドウをまとめて現在 Space に引き寄せる
-  const sidebarWn = getElectronWinNumber(ws.win);
-  const allWns = [...new Set([...wns, ...(sidebarWn ? [sidebarWn] : [])])];
+  const allWns = [...new Set([...wns, ...ownWindowIds(ws)])];
   if (allWns.length && axHelper && axHelper.moveWindowsToActiveSpace) {
     try { axHelper.moveWindowsToActiveSpace(allWns); } catch (e) { console.warn('[tin] retile moveToActiveSpace failed:', e?.message || e); }
   }
@@ -2431,43 +2336,46 @@ ipcMain.handle('retile-now', async (event) => {
 });
 
 // ── mac: TiN ごと、スナップした端末を別デスクトップへ運ぶ (lib/space-carry.js) ──
-// 他アプリの窓は「タイトルバーを掴んだまま切替キー」でしか Space を越えられない
-// (macOS 26 実測、詳細は lib/space-carry.js 冒頭)。運んでいる間は合成のマウスとキーが
-// 画面を行き来するので、TiN 側の自動処理 (端末が前面に来たら上部バーを持ち上げる等) を止める。
-
+// 本体を先頭に固定する。番号が取れなかった本体を内蔵端末で代用しない。
+function windowId(win) {
+  if (!win || win.isDestroyed() || !axHelper?.getWindowIdFromHandle) return 0;
+  try {
+    const handle = win.getNativeWindowHandle();
+    return axHelper.getWindowIdFromHandle(handle.length === 4 ? handle.readUInt32LE(0) : handle.readBigUInt64LE(0));
+  } catch { return 0; }
+}
 function ownWindowIds(ws) {
-  const ids = [];
-  const add = (win) => {
-    if (!win || win.isDestroyed() || !axHelper?.getWindowIdFromHandle) return;
-    try {
-      const wid = axHelper.getWindowIdFromHandle(win.getNativeWindowHandle().readBigUInt64LE(0));
-      if (wid > 0) ids.push(wid);
-    } catch (e) { console.warn('[tin] ownWindowIds failed:', e?.message || e); }
-  };
-  add(ws.win);
-  for (const [, gw] of ws.gridWindows) add(gw.win);
-  return ids;
+  const main = windowId(ws.win);
+  if (!main) return [];
+  return [main, ...[...ws.gridWindows.values()].map(gw => windowId(gw.win)).filter(Boolean)];
 }
 
 const CARRY_PLAN_TEXT = {
-  edge: 'その向きにはデスクトップがありません',
-  'fullscreen-target': '全画面 (フルスクリーン) のデスクトップには他のアプリの窓を入れられません',
+  edge: 'その方向には移動できません。デスクトップのメニューから新しいデスクトップを追加できます',
+  'fullscreen-target': 'フルスクリーンのアプリには移動できません',
   'same-space': '今いるデスクトップです',
-  'other-display': '別のディスプレイのデスクトップへは移せません',
+  'other-display': '別のディスプレイにあるウィンドウです',
+  'no-target': '移動先がなくなりました。デスクトップを選び直してください',
+  'no-active-space': '移動元のデスクトップを確認できませんでした',
+  'no-tin-space': 'TiN のデスクトップを確認できませんでした',
+  'no-native': 'デスクトップ移動には最新版の TiN と ax_helper が必要です',
+  'display-changed': '画面構成を確認できません。デスクトップを選び直してください',
+  'mc-unavailable': 'Mission Control を開けませんでした',
+  'cannot-add': 'デスクトップを追加できませんでした。Mission Control の「＋」で追加してから選んでください',
+  busy: '移動中またはマウス操作中です。操作が終わってからもう一度お試しください',
 };
+const carryError = reason => ({ ok: false, reason, message: CARRY_PLAN_TEXT[reason] || 'デスクトップを移動できませんでした' });
+const waitForDesktop = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // 運ぶ前の共通チェック。OK なら { ok:true, hotkeys }。
 function carryPreflight() {
-  const need = ['getActiveSpaceId', 'getSpacesList', 'getSpaceHotkeys', 'postHotkey', 'postMouse', 'hitTestPoint', 'getWindowBounds'];
-  if (!axHelper || need.some(f => typeof axHelper[f] !== 'function')) return { ok: false, reason: 'no-native', message: 'この版の TiN は運ぶ機能に未対応です (ax_helper を再ビルド)' };
-  if (spaceCarryActive()) return { ok: false, reason: 'busy', message: '別のデスクトップへ移動中です' };
-  if (axHelper.isAXTrusted && !axHelper.isAXTrusted()) return { ok: false, reason: 'no-ax', message: 'アクセシビリティの許可が必要です' };
-  const hotkeys = axHelper.getSpaceHotkeys();
-  if ([hotkeys.right, hotkeys.left].some(h => !h || !h.enabled)) {
-    return { ok: false, reason: 'hotkey-disabled',
-      message: 'システム設定 > キーボード > ショートカット > Mission Control の「左/右の操作スペースに移動」を有効にしてください' };
-  }
-  return { ok: true, hotkeys };
+  const need = ['getActiveSpaceId', 'getSpacesList', 'getSpaceForWindows', 'moveWindowsToSpaceId',
+    'getSpaceHotkeys', 'postHotkey', 'postMouse', 'hitTestPoint', 'getWindowBounds', 'getCursorPosition', 'warpCursor'];
+  if (!axHelper || need.some(f => typeof axHelper[f] !== 'function')) return carryError('no-native');
+  if (spaceCarryActive() || axHelper.isMouseButtonDown?.()) return carryError('busy');
+  if (axHelper.isAXTrusted && !axHelper.isAXTrusted()) return { ok: false, reason: 'no-ax',
+    message: 'システム設定 → プライバシーとセキュリティ → アクセシビリティで TiN を許可してください' };
+  return { ok: true, hotkeys: axHelper.getSpaceHotkeys() };
 }
 
 // その Space がいずれかのディスプレイで今見えているか。分からないときは true (休ませない側に倒す)。
@@ -2488,26 +2396,44 @@ function snappedCarryList(ws) {
     .map(i => ({ wn: i.windowNumber, pid: i.pid, app: i.app, title: i.title || '', windowIndex: i.windowIndex || 0 }));
 }
 function spaceOfWn(wn) {
+  if (!wn) return 0;
   try { return Number((axHelper.getSpaceForWindows([wn])[0] || {}).spaceId || 0); } catch { return 0; }
 }
 
-// 1 回分の「運ぶ」(source → target)。groups: [{ plan, externals }] を順に処理し、最後に自分の窓を送る。
+function workspaceCarryGroups(ws, spaces, target, source) {
+  const external = snappedCarryList(ws);
+  const locations = axHelper.getSpaceForWindows(external.map(e => e.wn));
+  return groupCarry(spaces, external, locations, target, source);
+}
+
 // TiN が居る画面の範囲 (Mission Control で画面が複数あるとき、どの画面の縮小表示を使うか)
 function carryDisplayFrame(ws) {
   try { return screen.getDisplayMatching(ws.win.getBounds()).bounds; } catch { return null; }
 }
 
-// 運搬は windowOps の排他で持つ (その間、ほかの待たない移動と上げるは捨てる)
-async function runCarry(ws, label, hotkeys, groups, ownWns, target) {
-  const r = await windowOps.exclusive(`space-carry:${label}`, () => runCarryInner(ws, label, hotkeys, groups, ownWns, target));
-  if (r.busy) return { ok: false, reason: 'busy', message: '別のデスクトップへ移動中です' };
-  return r.value;
+// 追加から移動完了まで 1 回の操作として扱う。途中で失敗しても進捗表示を解除する。
+async function withCarry(ws, label, total, fn) {
+  const send = data => {
+    try { if (ws.win && !ws.win.isDestroyed()) ws.win.webContents.send('space-carry-progress', data); } catch {}
+  };
+  const r = await windowOps.exclusive('space-carry:' + label, async () => {
+    applyStackLevel(ws);
+    beginStabilize('space-carry:' + label, ws);
+    send({ phase: label === 'create' ? 'create' : 'start', total });
+    try { return await fn(send); }
+    finally {
+      windowOps.invalidate();
+      send({ phase: 'end' });
+    }
+  });
+  return r.busy ? carryError('busy') : r.value;
 }
-async function runCarryInner(ws, label, hotkeys, groups, ownWns, target) {
-  beginStabilize(`space-carry:${label}`, ws);
-  const send = (ch, data) => { try { if (ws.win && !ws.win.isDestroyed()) ws.win.webContents.send(ch, data); } catch {} };
+
+async function runCarryInner(ws, label, hotkeys, groups, ownWns, target, send) {
   const total = groups.reduce((n, g) => n + g.externals.length, 0);
-  send('space-carry-progress', { phase: 'start', total });
+  const lastValid = groups.findLastIndex(g => g.plan.ok);
+  // ボタン・メニューでは先頭が TiN の移動元。呼び寄せでは本体が既に行き先にある。
+  const home = (label === 'button' || label === 'create') && total ? groups[0].plan.source : 0;
   const t0 = Date.now();
   const sum = { ok: true, target, moved: [], failed: [], tinMoved: 0, endedOn: 0 };
   let base = 0;
@@ -2519,32 +2445,33 @@ async function runCarryInner(ws, label, hotkeys, groups, ownWns, target) {
         base += g.externals.length;
         continue;
       }
+      if (home && !g.externals.length) continue;   // 端末が全て別の場所にある。空の組で TiN だけを先に送らない。
       console.log(`[tin] space-carry(${label}) ${g.plan.source}→${g.plan.target} steps=${g.plan.steps} externals=[${g.externals.map(e => e.wn)}]`);
       const r = await carryToSpace({
         ax: axHelper,
-        sleep: (ms) => new Promise(res => setTimeout(res, ms)),
+        sleep: waitForDesktop,
         log: (m) => console.log(`[tin] ${m}`),
-        onProgress: (p) => send('space-carry-progress', { phase: 'carry', done: base + p.done, total, title: p.title }),
+        onProgress: (p) => send({ phase: 'carry', done: base + p.done, total, title: p.title }),
         // Mission Control の縮小表示は題名で見分ける。端末の題名は claude の表示などで刻々変わるので、その場で取る
         liveTitles: () => {
           try { return new Map((axHelper.listWindowsAllSpaces() || []).map(w => [w.windowNumber, w.title || ''])); } catch { return new Map(); }
         },
         // 元のデスクトップで今見えている窓 (山ごと運んでよいかの判定と、関係ない窓が一緒に移っていないかの確認)
-        sourceWindows: () => { try { return axHelper.listWindows() || []; } catch { return []; } },
+        sourceWindows: () => windowOps.list({ fresh: true }),
       }, {
-        plan: g.plan, hotkeys, externals: g.externals, ownWns: gi === groups.length - 1 ? ownWns : [],
+        plan: g.plan, hotkeys, externals: g.externals, ownWns: gi === lastValid ? ownWns : [],
         displayFrame: carryDisplayFrame(ws),
-        // 同じアプリの関係ない窓を運ぶ間だけしまってよいアプリ (しまう→戻すが確実と確かめたターミナル系だけ)
-        hideApps: TERMINAL_APPS,
+        stayTogether: !!home && !sum.moved.length,
       });
       sum.moved.push(...r.moved);
       sum.failed.push(...r.failed);
       sum.tinMoved += r.tinMoved || 0;
       sum.endedOn = r.endedOn;
+      if (r.stayed === false) sum.message = 'ウィンドウを運べず、元のデスクトップへの復帰も確認できませんでした';
       base += g.externals.length;
     }
     // どの group も実行されなかった (全部 plan 失敗 or group 無し) ときも自分の窓は送る
-    if (!groups.some(g => g.plan.ok) && ownWns.length && axHelper.moveWindowsToSpaceId) {
+    if (!home && lastValid < 0 && ownWns.length && axHelper.moveWindowsToSpaceId) {
       try { axHelper.moveWindowsToSpaceId(ownWns, target); } catch {}
       sum.tinMoved = ownWns.filter(w => spaceOfWn(w) === target).length;
     }
@@ -2552,28 +2479,51 @@ async function runCarryInner(ws, label, hotkeys, groups, ownWns, target) {
     console.warn('[tin] space-carry error:', e?.message || e);
     sum.message = String(e?.message || e);
   }
-  sum.ok = !sum.message && sum.failed.length === 0 && sum.tinMoved === ownWns.length;
+  const actual = spaceOfWn(windowId(ws.win));
+  sum.endedOn = visibleSpace(axHelper, target);
+  if (home && !sum.moved.length && actual === home && sum.endedOn === home) {
+    sum.stayed = true;
+    sum.message ||= 'ウィンドウを 1 枚も運べなかったので、元のデスクトップに留まりました';
+  }
+  if (!sum.message && sum.endedOn !== target) sum.message = '移動先のデスクトップを表示できませんでした';
+  if (!sum.message && (actual !== target || sum.tinMoved !== ownWns.length)) sum.message = 'TiN または内蔵端末の移動を確認できませんでした';
+  sum.ok = !sum.message && sum.failed.length === 0;
   sum.elapsedMs = Date.now() - t0;
   console.log(`[tin] space-carry(${label}) done in ${sum.elapsedMs}ms ok=${sum.ok} moved=[${sum.moved}] failed=${JSON.stringify(sum.failed)} tinMoved=${sum.tinMoved}/${ownWns.length}`);
-  ws._tinSpaceId = target;
+  if (actual) ws._tinSpaceId = actual;
+  scheduleSaveWorkspaces();
   // 掴むときに数 px 動かしているので、スロットへ戻す。端末は TiN の上に並べ直す。
   setTimeout(() => {
+    if (!ws.win || ws.win.isDestroyed() || spaceCarryActive()) return;
     retileAll(ws, true).catch(() => {});
     ws._needsGroupRaise = true;
     raiseGroupAboveTin(ws, 0);
   }, 150);
-  send('space-carry-progress', { phase: 'end' });
   sum.failed = sum.failed.map(f => ({ ...f, reasonText: (CARRY_REASON_TEXT[f.reason] || CARRY_PLAN_TEXT[f.reason] || f.reason) + (f.by ? `: ${f.by}` : '') }));
   return sum;
 }
 
-// ◀ ▶ ↗ : TiN と繋いだ端末をまとめて、今のデスクトップから別のデスクトップへ
-async function carryWorkspaceToSpace(ws, { direction, targetSpaceId }) {
+// ボタン・メニュー・コマンドパレットで共通。別画面の isCurrent は使わない。
+async function carryWorkspaceToSpace(ws, { direction, targetSpaceId, create = false }) {
   const pre = carryPreflight();
   if (!pre.ok) return pre;
-  const plan = planCarry(axHelper.getSpacesList(), axHelper.getActiveSpaceId(), { direction, targetSpaceId });
-  if (!plan.ok) return { ok: false, reason: plan.reason, message: CARRY_PLAN_TEXT[plan.reason] || `移動先を決められませんでした (${plan.reason})` };
-  return runCarry(ws, 'button', pre.hotkeys, [{ plan, externals: snappedCarryList(ws) }], ownWindowIds(ws), plan.target);
+  const own = ownWindowIds(ws);
+  const source = own.length && spaceOfWn(own[0]);
+  if (!source || visibleSpace(axHelper, source) !== source) return carryError('no-tin-space');
+  const label = create ? 'create' : 'button';
+  return withCarry(ws, label, ws.snappedExternals.size, async send => {
+    if (create) {
+      const result = await pressDesktop({ ax: axHelper, sleep: waitForDesktop }, { source, displayFrame: carryDisplayFrame(ws) });
+      if (!result.ok) return carryError(result.reason);
+      targetSpaceId = result.target;
+      if (windowId(ws.win) !== own[0] || spaceOfWn(own[0]) !== source) return carryError('display-changed');
+    }
+    const spaces = axHelper.getSpacesList();
+    const plan = planCarry(spaces, source, { direction, targetSpaceId });
+    if (!plan.ok) return carryError(plan.reason);
+    const groups = workspaceCarryGroups(ws, spaces, plan.target, source);
+    return runCarryInner(ws, label, pre.hotkeys, groups, own, plan.target, send);
+  });
 }
 
 // TiN の窓が居るデスクトップへ、別のデスクトップに居る繋いだ端末を呼び寄せる。
@@ -2591,17 +2541,11 @@ async function gatherSnappedToTin(ws, label) {
     return { ok: false, reason: 'fullscreen-target',
       message: '全画面のデスクトップには他のアプリの窓を入れられません。全画面ではなく、通常のデスクトップで TiN を画面いっぱいに広げてください' };
   }
-  const bySource = new Map();
-  for (const e of snappedCarryList(ws)) {
-    const sp = spaceOfWn(e.wn);
-    if (!sp || sp === tinSpace) continue;
-    if (!bySource.has(sp)) bySource.set(sp, []);
-    bySource.get(sp).push(e);
-  }
+  const groups = workspaceCarryGroups(ws, spaces, tinSpace);
   const ownAway = own.filter(w => spaceOfWn(w) !== tinSpace);
-  if (!bySource.size && !ownAway.length) return { ok: true, target: tinSpace, moved: [], failed: [], nothing: true };
-  const groups = [...bySource].map(([src, externals]) => ({ plan: planCarry(spaces, src, { targetSpaceId: tinSpace }), externals }));
-  return runCarry(ws, label, pre.hotkeys, groups, ownAway, tinSpace);
+  if (!groups.length && !ownAway.length) return { ok: true, target: tinSpace, moved: [], failed: [], nothing: true };
+  const total = groups.reduce((n, g) => n + g.externals.length, 0);
+  return withCarry(ws, label, total, send => runCarryInner(ws, label, pre.hotkeys, groups, ownAway, tinSpace, send));
 }
 
 // poll が「TiN のデスクトップが変わった」を見つけたときに呼ぶ。ユーザーがまだ TiN を掴んでいる・
@@ -2631,292 +2575,40 @@ function scheduleSpaceFollow(ws, from, to) {
     .finally(() => { ws._followPending = false; });
 }
 
-// TiN サイドバー + snap 済みウィンドウを丸ごと次/前のデスクトップ (Space) に移動。
-// direction: +1 = 次, -1 = 前。移動後ユーザーがスワイプして確認する。
-// Electron BrowserWindow の CGWindowNumber を title でマッチして返す。
-// transparent ウィンドウは CGWindowList に出ないため AX 経由でウィンドウ番号を取得。
-// AX から取得した windowNumber[] を pid のタイトルでマッチせずそのまま返す。
-// 各 BrowserWindow は AX の window 配列の先頭から順に対応するが、
-// ここでは pid の全 wn を返して呼び出し側で使う。
-const _electronWnCache = new WeakMap();
-function getElectronWinNumber(win) {
-  if (!axHelper || !win || win.isDestroyed()) return null;
-  if (!axHelper.getWindowNumbersByPid) {
-    // fallback: CGWindowList
-    try {
-      const myPid = process.pid;
-      const title = win.getTitle();
-      const match = axHelper.listWindows().find(w => w.pid === myPid && w.title === title);
-      return match ? match.windowNumber : null;
-    } catch { return null; }
+ipcMain.handle('space-capability', () => IS_MAC || !!axHelper?.spacesCapable?.());
+
+ipcMain.handle('get-spaces', event => {
+  const ws = findWorkspace(event.sender);
+  if (!ws || !axHelper?.getSpacesList) return [];
+  const all = axHelper.getSpacesList();
+  return IS_MAC ? workspaceDesktops(all, spaceOfWn(windowId(ws.win))) : all;
+});
+
+async function moveDesktop(event, request) {
+  const ws = findWorkspace(event.sender);
+  if (!ws) return carryError('no-tin-space');
+  if (IS_MAC) {
+    const r = await carryWorkspaceToSpace(ws, request);
+    // 始める前に止まったときは運搬のログが出ない。画面の通知だけだと、あとから理由が分からない
+    if (!r.ok && r.reason) console.log(`[tin] space-carry refused: ${r.reason} ${JSON.stringify(request)}`);
+    return r;
   }
-  try {
-    const wns = axHelper.getWindowNumbersByPid(process.pid);
-    if (!wns || wns.length === 0) return null;
-    // BrowserWindow の index を bounds で近似マッチ
-    const b = win.getBounds();
-    const cgWins = axHelper.listWindows().filter(w => w.pid === process.pid);
-    if (cgWins.length > 0) {
-      // CGWindowList に出ていれば title マッチ
-      const title = win.getTitle();
-      const m = cgWins.find(w => w.title === title);
-      if (m) return m.windowNumber;
-    }
-    // transparent 等で CGWindowList に出ない場合: AX wns の最初を返す
-    // (複数ウィンドウがある場合は全部渡して moveToSpace で一括処理するため問題なし)
-    return wns[0] || null;
-  } catch { return null; }
+  if (request.create || !axHelper?.spacesCapable?.()) return { ok: false, message: '仮想デスクトップ移動を利用できません' };
+
+  const externals = snappedCarryList(ws);
+  const ownWns = ownWindowIds(ws);
+  const result = await withCarry(ws, 'button', externals.length, () =>
+    moveWindowsWorkspace(axHelper, { ...request, ownWns, externals }, waitForDesktop));
+  if (result.tinMoved && ws.win && !ws.win.isDestroyed()) {
+    await retileAll(ws);
+    scheduleSaveWorkspaces();
+  }
+  return result;
 }
 
-ipcMain.handle('push-to-space', async (event, { direction }) => {
-  const ws = findWorkspace(event.sender);
-  if (IS_MAC && ws) return carryWorkspaceToSpace(ws, { direction });
-  if (!ws || !axHelper || !axHelper.moveToSpace) return { ok: false };
-
-  // TiN 自身のウィンドウ番号を getNativeWindowHandle で確実に取得
-  // (transparent: true ウィンドウは CGWindowList/AX には出ない)
-  let electronWns = [];
-  if (ws.win && !ws.win.isDestroyed() && axHelper.getWindowIdFromHandle) {
-    try {
-      const handle = ws.win.getNativeWindowHandle();
-      const ptr = handle.readBigUInt64LE(0);
-      const wid = axHelper.getWindowIdFromHandle(ptr);
-      if (wid > 0) electronWns.push(wid);
-    } catch (e) {
-      console.log(`[tin] getWindowIdFromHandle error: ${e.message}`);
-    }
-  }
-
-  // snapped externals: 現 Space の snappedExternals を優先
-  let snappedWns = [...ws.snappedExternals.values()]
-    .map(info => info.windowNumber)
-    .filter(wn => typeof wn === 'number' && wn > 0);
-
-  // TiN が別 Space に移動済みで snappedExternals が空の場合は
-  // _lastKnownSnappedWns + listWindowsAllSpaces() でウィンドウを探す
-  if (snappedWns.length === 0 && ws._lastKnownSnappedWns.size > 0 && axHelper.listWindowsAllSpaces) {
-    try {
-      const allWinsList = axHelper.listWindowsAllSpaces();
-      const allWnSet = new Set(allWinsList.map(w => w.windowNumber));
-      for (const wn of ws._lastKnownSnappedWns) {
-        if (allWnSet.has(wn)) snappedWns.push(wn);
-        else ws._lastKnownSnappedWns.delete(wn); // 本当に閉じた
-      }
-    } catch (e) {
-      console.log(`[tin] listWindowsAllSpaces error: ${e.message}`);
-    }
-  }
-
-  console.log(`[tin] push-to-space dir=${direction} electronWns=[${electronWns}] snappedWns=[${snappedWns}]`);
-  if (!electronWns.length) return { ok: false, reason: 'no-tin-window' };
-
-  // 目標 Space ID を CGS から事前計算（yabai 検証と moveWindowsToSpaceId に使用）
-  let targetSpaceId = null;
-  if (axHelper.getSpacesList) {
-    try {
-      const spaceList = axHelper.getSpacesList();
-      const curIdx = spaceList.findIndex(s => s.isCurrent);
-      if (curIdx >= 0) {
-        const tgtIdx = ((curIdx + direction) + spaceList.length) % spaceList.length;
-        targetSpaceId = spaceList[tgtIdx].id;
-      }
-    } catch (e) { console.warn('[tin] push-to-space spaceList lookup failed:', e?.message || e); }
-  }
-
-  beginStabilize('push-to-space', ws);
-  try {
-    // ── sticky 方式: snapped windows は snap 時に sticky 化済み ──
-    // sticky window は全 Space に常時表示されるため、TiN を移動するだけで
-    // snapped window も新 Space に追従する。
-    // 100ms タイマー (_groupyFollowTimer) が位置を TiN に合わせて再配置する。
-
-    // TiN 自身を移動（CGS、自プロセスなので確実）
-    const tinMoved = axHelper.moveToSpace ? axHelper.moveToSpace(electronWns, direction) : 0;
-    console.log(`[tin] push-to-space tinMoved=${tinMoved} snappedSticky=${snappedWns.length}`);
-
-    // TiN を新 Space のディスプレイに合わせて中央配置
-    // 短い待機後に実行（Space アニメーション中はディスプレイ取得が不安定）
-    await new Promise(r => setTimeout(r, 180));
-    if (ws.win && !ws.win.isDestroyed()) {
-      const b = ws.win.getBounds();
-      const disp = screen.getDisplayNearestPoint({ x: b.x + b.width / 2, y: b.y + b.height / 2 });
-      const wa = disp.workArea;
-      ws.win.setBounds({
-        x: wa.x + Math.round((wa.width - b.width) / 2),
-        y: wa.y + Math.round((wa.height - b.height) / 2),
-        width: b.width, height: b.height,
-      });
-      // retileAll で sticky snapped windows を TiN の新位置に揃える
-      await retileAll(ws, true).catch(() => {});
-    }
-
-    // _tinSpaceId 更新（space-follow ポーリングの誤検知防止）
-    if (electronWns.length > 0 && axHelper.getSpaceForWindows) {
-      try {
-        const spaces = axHelper.getSpaceForWindows([electronWns[0]]);
-        const sid = Number(spaces[0]?.spaceId || 0);
-        if (sid > 0) ws._tinSpaceId = sid;
-      } catch (e) { console.warn('[tin] push-to-space _tinSpaceId sync failed:', e?.message || e); }
-    }
-
-    return { ok: true, moved: tinMoved };
-  } catch (e) {
-    console.log(`[tin] push-to-space error: ${e.message}`);
-    return { ok: false, error: e.message };
-  }
-});
-
-// ── Space 一覧取得 ──
-// yabai query を優先、なければ CGS native で返す
-// 仮想デスクトップ(Space)機能が使えるか。Windows は VirtualDesktopAccessor.dll が
-// ロードできた時だけ true。renderer は Windows でこれが true の時のみ Space UI を出す。
-ipcMain.handle('space-capability', () => {
-  if (!IS_WIN) return true; // macOS は従来通り(yabai/CGS)
-  try { return !!(axHelper && axHelper.spacesCapable && axHelper.spacesCapable()); } catch { return false; }
-});
-
-ipcMain.handle('get-spaces', async (event) => {
-  // mac: 運ぶ機能は CGS の Space ID と並び順で動くので、ピッカーも同じ一覧を出す。
-  // isFullscreen = フルスクリーンのアプリのデスクトップ (運び込めないので選ばせない)。
-  // isTin = 呼んだ TiN の窓が居るデスクトップ (上部バーの「デスクトップ N/M」用)。
-  if (IS_MAC && axHelper?.getSpacesList && axHelper?.getActiveSpaceId) {
-    try {
-      const all = axHelper.getSpacesList();
-      const ws = findWorkspace(event.sender);
-      const tinWn = ws ? ownWindowIds(ws)[0] : 0;
-      const tinSpace = tinWn ? spaceOfWn(tinWn) : 0;
-      const base = all.find(s => s.id === tinSpace) || all.find(s => s.isCurrent);
-      return all.filter(s => !base || s.display === base.display).map((s, i) => ({
-        index: i + 1, id: s.id, label: '', isCurrent: s.isCurrent, isFullscreen: Number(s.type) !== 0,
-        isTin: tinSpace > 0 && s.id === tinSpace,
-      }));
-    } catch (e) { console.warn('[tin] get-spaces (CGS) failed:', e?.message || e); }
-  }
-  const p = getYabaiPath();
-  if (p && await yabaiIsRunning()) {
-    try {
-      const { stdout } = await execAsync(`${p} -m query --spaces`, { timeout: 2000 });
-      const ys = JSON.parse(stdout);
-      return ys.map(s => ({
-        index: s.index,
-        id: s.id,
-        label: s.label || '',
-        isCurrent: !!(s['has-focus'] || s.focused || s['is-visible']),
-      }));
-    } catch (e) { console.warn('[tin] get-spaces (yabai) failed:', e?.message || e); }
-  }
-  if (axHelper && axHelper.getSpacesList) {
-    try {
-      return axHelper.getSpacesList().map(s => ({
-        index: s.index,
-        id: s.id,
-        label: '',
-        isCurrent: s.isCurrent,
-      }));
-    } catch (e) { console.warn('[tin] get-spaces (CGS) failed:', e?.message || e); }
-  }
-  return [];
-});
-
-// ── 特定 Space への移動 (ピッカー用) ──
-// targetSpaceId: CGS Space ID (get-spaces の id フィールド)
-// targetIndex:   yabai Space index (get-spaces の index フィールド、yabai 使用時)
-ipcMain.handle('push-to-space-to', async (event, { targetSpaceId, targetIndex }) => {
-  const ws = findWorkspace(event.sender);
-  if (IS_MAC && ws) return carryWorkspaceToSpace(ws, { targetSpaceId });
-  if (!ws || !axHelper) return { ok: false };
-
-  // TiN ウィンドウ番号取得
-  let electronWns = [];
-  if (ws.win && !ws.win.isDestroyed() && axHelper.getWindowIdFromHandle) {
-    try {
-      const handle = ws.win.getNativeWindowHandle();
-      const ptr = handle.readBigUInt64LE(0);
-      const wid = axHelper.getWindowIdFromHandle(ptr);
-      if (wid > 0) electronWns.push(wid);
-    } catch (e) { console.warn('[tin] push-to-space-to: TiN wid lookup failed:', e?.message || e); }
-  }
-  if (!electronWns.length) return { ok: false, reason: 'no-tin-window' };
-
-  // snapped 全取得（別 Space のものも含む）
-  let snappedWns = [...ws.snappedExternals.values()]
-    .map(i => i.windowNumber).filter(wn => typeof wn === 'number' && wn > 0);
-  if (snappedWns.length === 0 && ws._lastKnownSnappedWns.size > 0 && axHelper.listWindowsAllSpaces) {
-    try {
-      const allWns = new Set(axHelper.listWindowsAllSpaces().map(w => w.windowNumber));
-      for (const wn of ws._lastKnownSnappedWns) {
-        if (allWns.has(wn)) snappedWns.push(wn);
-        else ws._lastKnownSnappedWns.delete(wn);
-      }
-    } catch (e) { console.warn('[tin] push-to-space-to: listWindowsAllSpaces failed:', e?.message || e); }
-  }
-
-  console.log(`[tin] push-to-space-to spaceId=${targetSpaceId} idx=${targetIndex} electronWns=[${electronWns}] snappedWns=[${snappedWns}]`);
-  beginStabilize('push-to-space-to', ws);
-  try {
-    let yabaiMoved = 0, cgsMoved = 0;
-
-    // ターミナル移動: yabai 絶対インデックス優先
-    const yabaiSucceeded = new Set();
-    if (snappedWns.length > 0) {
-      const p = getYabaiPath();
-      if (p && targetIndex && await yabaiIsRunning()) {
-        await Promise.all(snappedWns.map(async wn => {
-          try {
-            await execAsync(`${p} -m window ${wn} --space ${targetIndex}`, { timeout: 3000 });
-            yabaiSucceeded.add(wn);
-          } catch (e) {
-            console.log(`[tin] yabai wn=${wn} --space ${targetIndex} failed: ${e.stderr?.trim()}`);
-          }
-        }));
-        yabaiMoved = yabaiSucceeded.size;
-      }
-      // yabai 偽陽性を検証: 実際に targetSpaceId に移動したか確認
-      if (yabaiSucceeded.size > 0 && axHelper.getSpaceForWindows && targetSpaceId) {
-        const actualSpaces = axHelper.getSpaceForWindows([...yabaiSucceeded]);
-        for (const s of actualSpaces) {
-          if (Number(s.spaceId) !== Number(targetSpaceId)) {
-            console.log(`[tin] yabai偽陽性 wn=${s.wn}: spaceId=${s.spaceId} ≠ target=${targetSpaceId} → CGS fallback`);
-            yabaiSucceeded.delete(s.wn);
-          }
-        }
-        yabaiMoved = yabaiSucceeded.size;
-      }
-      // yabai で実際に動かなかった分は CGS で移動
-      const cgsTargets = snappedWns.filter(wn => !yabaiSucceeded.has(wn));
-      if (cgsTargets.length > 0 && axHelper.moveWindowsToSpaceId && targetSpaceId) {
-        cgsMoved = axHelper.moveWindowsToSpaceId(cgsTargets, targetSpaceId);
-        console.log(`[tin] cgs moved ${cgsMoved}/${cgsTargets.length} to spaceId=${targetSpaceId}`);
-      }
-    }
-
-    // TiN 自身を CGS で移動
-    let tinMoved = 0;
-    if (axHelper.moveWindowsToSpaceId && targetSpaceId) {
-      tinMoved = axHelper.moveWindowsToSpaceId(electronWns, targetSpaceId);
-    }
-
-    // センタリング + retile
-    if (ws.win && !ws.win.isDestroyed()) {
-      const b = ws.win.getBounds();
-      const disp = screen.getDisplayNearestPoint({ x: b.x + b.width / 2, y: b.y + b.height / 2 });
-      const wa = disp.workArea;
-      ws.win.setBounds({ x: wa.x + Math.round((wa.width - b.width) / 2), y: wa.y + Math.round((wa.height - b.height) / 2), width: b.width, height: b.height });
-      retileAll(ws, true).catch(() => {});
-    }
-    if (electronWns.length > 0 && axHelper.getSpaceForWindows) {
-      try {
-        const spaces = axHelper.getSpaceForWindows([electronWns[0]]);
-        const sid = Number(spaces[0]?.spaceId || 0);
-        if (sid > 0) ws._tinSpaceId = sid;
-      } catch (e) { console.warn('[tin] push-to-space _tinSpaceId sync failed:', e?.message || e); }
-    }
-    return { ok: true, moved: tinMoved + yabaiMoved + cgsMoved };
-  } catch (e) {
-    console.log(`[tin] push-to-space-to error: ${e.message}`);
-    return { ok: false, error: e.message };
-  }
-});
+ipcMain.handle('push-to-space', (event, { direction }) => moveDesktop(event, { direction }));
+ipcMain.handle('push-to-space-to', (event, { targetSpaceId }) => moveDesktop(event, { targetSpaceId }));
+ipcMain.handle('push-to-new-space', event => moveDesktop(event, { create: true }));
 
 // slot の順序を並べ替え (line card の間にドロップする挿入操作)。
 // src の entry を dst の前/後ろに挿入し、全 slot を 0,1,2,... で再割当。
@@ -3487,8 +3179,6 @@ function createWorkspace(name, savedState) {
     }
 
     // TiN 自身が別 Space に移動した検知 (Mission Control / 直接 Space 移動)
-    // sticky 方式: snapped windows は全 Space に存在するため CGS 移動は不要
-    // TiN が新 Space に来たら retileAll で位置を揃えるだけでよい
     // _tinSpaceId を常時更新 (Space 復元・space-follow の両方に使用)
     let tinSpaceNow = 0;
     if (axHelper && axHelper.getSpaceForWindows && axHelper.getWindowIdFromHandle) {
@@ -3506,7 +3196,7 @@ function createWorkspace(name, savedState) {
             // 新しい値に更新され、明けても「動いた」と気づけない (起動直後や運搬直後 30 秒の移動を取りこぼした)。
             // 自分の運搬との二重起動は spaceCarryActive() / _followPending で防ぐ。
             const canCarryFollow = IS_MAC && typeof axHelper.postHotkey === 'function';
-            if (ws.snappedExternals.size > 0 && !spaceCarryActive() && (canCarryFollow || !isStabilizing(ws)) &&
+            if ((ws.snappedExternals.size || (canCarryFollow && ws.gridWindows.size)) && !spaceCarryActive() && (canCarryFollow || !isStabilizing(ws)) &&
                 ws._tinSpaceId > 0 && tinSpaceId !== ws._tinSpaceId) {
               if (canCarryFollow) {
                 // mac: 他アプリの窓は「掴んで運ぶ」でしか付いてこない (lib/space-carry.js)

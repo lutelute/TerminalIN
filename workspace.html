@@ -130,7 +130,7 @@
   body.show-empty-slots #gp-grid,
   body.show-grid-overlay #gp-grid { opacity: 1; }
   /* ポップアップ / ドロワー表示中は非表示 */
-  body:has(.grid-size-popup, #tab-ctx-menu, .slot-picker) #gp-grid,
+  body:has(.grid-size-popup, .space-picker-popup, #tab-ctx-menu, .slot-picker) #gp-grid,
   body.drawer-open #gp-grid { opacity: 0 !important; }
 
   /* グリッド全体に薄い板 — 空きエリアをひとつの領域として示す */
@@ -798,29 +798,6 @@
   .grid-size-item:hover svg, .grid-size-item.active svg { opacity: 1; }
 
   /* ── Space picker popup ── */
-  .space-picker-popup {
-    position: fixed; z-index: 9999;
-    background: #fff; border: 1px solid rgba(0,0,0,0.12);
-    border-radius: 8px; padding: 4px;
-    box-shadow: 0 4px 20px rgba(0,0,0,0.18);
-    min-width: 120px; max-height: 260px; overflow-y: auto;
-  }
-  .space-picker-item {
-    display: flex; align-items: center; gap: 6px;
-    padding: 5px 9px; border: none; background: transparent;
-    border-radius: 5px; cursor: pointer; width: 100%;
-    font-size: 11px; font-family: 'SF Mono','Menlo',monospace;
-    color: rgba(0,0,0,0.55); transition: all 0.1s; text-align: left;
-    white-space: nowrap;
-  }
-  .space-picker-item:hover { background: rgba(0,0,0,0.06); color: rgba(0,0,0,0.8); }
-  .space-picker-item.current { font-weight: 700; color: rgba(0,0,0,0.75); }
-  .space-picker-item.fullscreen { opacity: .4; cursor: default; }
-  .space-picker-item.fullscreen:hover { background: transparent; }
-  .space-picker-item .sp-num {
-    font-size: 9px; opacity: 0.45; min-width: 18px;
-  }
-
   /* ── Terminal card (sidebar embedded) ── */
   .term-card {
     background: rgba(0,0,0,0.025); border: 1px solid rgba(0,0,0,0.07);
@@ -1452,6 +1429,8 @@ const ICONS = {
   space: '<rect x="4" y="11.2" width="10.5" height="1.6" rx=".8"/><path d="M14 6.8 19.5 12 14 17.2Z"/>',
   deskPrev: '<path d="M14.5 6 8.5 12l6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>',
   deskNext: '<path d="M9.5 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>',
+  desk: '<rect x="3" y="4" width="18" height="13" rx="2.2" opacity=".4"/><rect x="8" y="18.4" width="8" height="2.2" rx="1.1"/>',
+  check: '<path d="M5.5 12.6l4.2 4.2 8.8-9.6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>',
   sparkle: '<path d="M10 3.5c.6 3.6 2.9 5.9 6.5 6.5-3.6.6-5.9 2.9-6.5 6.5-.6-3.6-2.9-5.9-6.5-6.5 3.6-.6 5.9-2.9 6.5-6.5Z"/><path d="M18 14.5c.3 1.7 1.3 2.7 3 3-1.7.3-2.7 1.3-3 3-.3-1.7-1.3-2.7-3-3 1.7-.3 2.7-1.3 3-3Z" opacity=".5"/>',
   settings: '"""+gear+"""',
   window: '<rect x="7" y="4" width="13" height="10" rx="2" opacity=".35"/><rect x="4" y="8" width="13" height="11.5" rx="2"/>',
@@ -1692,12 +1671,17 @@ function commandDefinitions() {
       desc: 'ホットキーや動作モードなどの設定画面を開く', run: openPreferences },
   ];
   if (_commandCanMoveSpaces) {
-    items.push(
-      { icon: 'space', label: 'Move workspace to next Space', meta: 'SPACE', preview: 'space',
-        desc: 'ワークスペース全体 (TiN と snapped 窓) を隣のデスクトップへ移す', run: () => moveWorkspaceSpace('push-to-space', { direction: 1 }) },
-      { icon: 'space', label: 'Move workspace to previous Space', meta: 'SPACE', preview: 'space',
-        desc: 'ワークスペース全体 (TiN と snapped 窓) を前のデスクトップへ移す', run: () => moveWorkspaceSpace('push-to-space', { direction: -1 }) },
-    );
+    const at = _commandSpaces.findIndex(s => s.isCurrent);
+    for (const direction of [1, -1]) {
+      if (!_commandSpaces[at + direction] || at < 0) continue;
+      const next = direction > 0;
+      items.push({ icon: 'space', label: 'Move workspace to ' + (next ? 'next' : 'previous') + ' Space',
+        meta: 'SPACE', preview: 'space', desc: (next ? '右' : '左') + 'のデスクトップへまとめて移動',
+        run: () => moveWorkspaceSpace('push-to-space', { direction }) });
+    }
+    if (process.platform === 'darwin') items.push({ icon: 'space', label: 'Move workspace to new Desktop',
+      meta: 'SPACE', preview: 'space', desc: '新しいデスクトップを追加して移動',
+      run: () => moveWorkspaceSpace('push-to-new-space') });
   }
   for (const [slot, data] of Object.entries(gridSlots)) {
     items.push({
@@ -1722,11 +1706,11 @@ function commandDefinitions() {
     });
   }
   for (const space of _commandSpaces) {
+    if (space.isCurrent) continue;
     items.push({
-      icon: 'space', label: `Move workspace to ${space.label || (space.isFullscreen ? 'full-screen app' : `Desktop ${space.index}`)}`,
-      meta: space.isCurrent ? 'CURRENT SPACE' : 'SPACE',
-      preview: 'space', desc: space.isCurrent ? '今いるデスクトップ (移動なし)' : space.isFullscreen ? 'フルスクリーンのアプリ (移せない)' : 'ワークスペース全体をこのデスクトップへ移す',
-      run: () => (space.isCurrent || space.isFullscreen) ? undefined : moveWorkspaceSpace('push-to-space-to', { targetSpaceId: space.id, targetIndex: space.index }),
+      icon: 'space', label: 'Move workspace to ' + (space.label || 'Desktop ' + space.index),
+      meta: 'SPACE', preview: 'space', desc: 'デスクトップ ' + space.index + ' へまとめて移動',
+      run: () => moveWorkspaceSpace('push-to-space-to', { targetSpaceId: space.id }),
     });
   }
   return items;
@@ -1735,7 +1719,7 @@ function renderCommandPalette(query = '') {
   const host = document.getElementById('tin-command-list');
   if (!host) return;
   const q = query.trim().toLocaleLowerCase();
-  _commandItems = commandDefinitions().filter(item => !q || `${item.label} ${item.meta}`.toLocaleLowerCase().includes(q));
+  _commandItems = commandDefinitions().filter(item => !q || `${item.label} ${item.meta} ${item.desc || ''}`.toLocaleLowerCase().includes(q));
   _commandSelected = Math.min(_commandSelected, Math.max(0, _commandItems.length - 1));
   if (_commandItems.length === 0) {
     host.innerHTML = '<div class="command-empty">No matching commands</div>';
@@ -1844,6 +1828,7 @@ function runSelectedCommand(index = _commandSelected) {
   Promise.resolve(item.run()).catch(() => showToast('Command failed', 'error'));
 }
 function openCommandPalette() {
+  closeSpacePicker();
   const backdrop = document.getElementById('tin-command-backdrop');
   const input = document.getElementById('tin-command-search');
   if (!backdrop || !input) return;
@@ -2554,86 +2539,209 @@ function showToast(msg, kind = 'info', ms = 2200) {
   }, ms);
 }
 
-// ── TiN ごと端末を別デスクトップへ (mac は「掴んで運ぶ」— main の carryWorkspaceToSpace) ──
-// 運んでいる間は合成のマウスとキーで画面が行き来するので、触らないでもらう表示を出す。
-let _spaceCarryBanner = null;
-ipcRenderer.on('space-carry-progress', (_e, p) => {
-  if (p.phase === 'end') { if (_spaceCarryBanner) { _spaceCarryBanner.remove(); _spaceCarryBanner = null; } return; }
-  if (!_spaceCarryBanner) {
-    _spaceCarryBanner = document.createElement('div');
-    _spaceCarryBanner.style.cssText = `
-      position:fixed; top:44px; left:50%; transform:translateX(-50%); z-index:10002;
-      background:rgba(28,28,30,0.94); color:#fff; padding:10px 16px; border-radius:10px;
-      font-size:12px; line-height:1.5; box-shadow:0 8px 24px rgba(0,0,0,0.35); pointer-events:none; text-align:center;`;
-    document.body.appendChild(_spaceCarryBanner);
-  }
-  const total = p.total || 0;
-  const step = p.phase === 'carry' ? `端末 ${Math.min((p.done || 0) + 1, total)} / ${total}` : '準備中';
-  _spaceCarryBanner.textContent = `別のデスクトップへ移動中… ${total ? step : ''}  終わるまでマウスとキーボードに触らないでください`;
-});
-async function moveWorkspaceSpace(channel, args) {
-  let r;
-  try { r = await ipcRenderer.invoke(channel, args); } catch (e) { r = { ok: false, message: String(e && e.message || e) }; }
-  reportSpaceCarry(r);
-  refreshDeskLabel(true);
-  return r;
-}
-// TiN を自分で別デスクトップへ動かした・整列を押したときの呼び寄せ結果 (main の gatherSnappedToTin)
-ipcRenderer.on('space-carry-result', (_e, r) => { reportSpaceCarry(r); refreshDeskLabel(true); });
+// ── デスクトップ移動 ──
+// タイトルバーは render ごとに作り直される。ポップアップと進捗はウィンドウにつき 1 つ。
+let _deskInfo = null, _deskInfoAt = 0;
+let _spacePicker = null, _spaceRequestPending = false, _spaceProgress = null;
+const spaceBusy = () => _spaceRequestPending || !!_spaceProgress;
+const newDesktopTitle = '新しいデスクトップを追加して移動';
 
-// 上部バーの「‹ デスクトップ N/M ›」の番号。TiN が居るデスクトップ (get-spaces の isTin)。
-// render() のたびに上部バーは作り直されるので、値はここに持って要素を書き換える。
-var _deskInfo = null;   // { index, total, hasPrev, hasNext }  (var: render が先に走っても TDZ にしない)
-var _deskInfoAt = 0;
-function deskLabelText() {
-  return _deskInfo ? `デスクトップ ${_deskInfo.index}/${_deskInfo.total}` : 'デスクトップ';
-}
 function applyDeskInfo() {
   const label = document.getElementById('space-label-btn');
-  if (label) label.textContent = deskLabelText();
+  if (!label) return;
+  const busy = spaceBusy();
   const prev = document.getElementById('space-prev-btn');
   const next = document.getElementById('space-next-btn');
-  if (prev) {
-    prev.disabled = !!_deskInfo && !_deskInfo.hasPrev;
-    prev.title = prev.disabled ? '左に移せるデスクトップがありません' : '繋いだ端末ごと、左のデスクトップへ移す';
+  const add = document.getElementById('space-add-btn');
+  label.setAttribute('aria-expanded', String(!!_spacePicker));
+  label.disabled = busy;
+  if (add) add.disabled = busy;
+  prev.disabled = busy || !_deskInfo?.hasPrev;
+  next.disabled = busy || !_deskInfo?.hasNext;
+  prev.title = _deskInfo?.hasPrev ? '左のデスクトップへまとめて移動' : '左にデスクトップがありません';
+  next.title = _deskInfo?.hasNext ? '右のデスクトップへまとめて移動' : '右にデスクトップがありません';
+  // 幅が狭いときは CSS で .sl-word を隠し、アイコンと番号だけにする
+  const word = busy ? (_spaceProgress?.phase === 'create' ? '追加中' : '移動中') : 'デスクトップ';
+  const num = busy ? spaceStep() : _deskInfo ? _deskInfo.index + '/' + _deskInfo.total : '';
+  label.querySelector('.sl-word').textContent = num ? word + ' ' : word;
+  label.querySelector('.sl-num').textContent = num;
+  label.setAttribute('aria-label', word + ' ' + num + (busy ? '' : '。移動先を選ぶ'));
+  document.body.classList.toggle('space-busy', busy);
+}
+// 運び終えた枚数。山ごと 1 回で運ぶ間は 0 のままなので、1 枚も終わっていなければ出さない
+function spaceStep() {
+  const p = _spaceProgress;
+  return p?.phase === 'carry' && p.total && p.done ? Math.min(p.done, p.total) + '/' + p.total : '';
+}
+// 一緒に動くもの: 「TiN・内蔵端末 1・ウィンドウ 5 枚」
+function carryContents() {
+  const pty = Object.keys(gridSlots).length, ext = snappedExternals.size;
+  return ['TiN', pty && '内蔵端末 ' + pty, ext && 'ウィンドウ ' + ext + ' 枚'].filter(Boolean).join('・');
+}
+// macOS は合成のマウスとキーで運ぶ。触らないでもらう注意は、終わるまで上部バーに出し続ける
+// (上部バーより下はスナップした窓に隠れる)。
+function renderSpaceProgress() {
+  let el = document.getElementById('space-progress');
+  const p = _spaceProgress;
+  if (!p || process.platform !== 'darwin') { el?.remove(); return; }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'space-progress';
+    el.setAttribute('role', 'status');
+    el.innerHTML = '<b></b><span>終わるまでマウスとキーボードを操作しないでください</span><i></i>';
+    document.body.appendChild(el);
   }
-  if (next) {
-    next.disabled = !!_deskInfo && !_deskInfo.hasNext;
-    next.title = next.disabled ? '右に移せるデスクトップがありません（Mission Control の「+」で足せます）' : '繋いだ端末ごと、右のデスクトップへ移す';
-  }
+  const step = spaceStep();
+  el.querySelector('b').textContent = p.phase === 'create' ? 'デスクトップを追加中'
+    : (p.total ? 'ウィンドウ ' + p.total + ' 枚を移動中' : 'TiN を移動中') + (step ? ' ' + step : '');
+  el.classList.toggle('waiting', !step);
+  el.querySelector('i').style.width = step ? Math.min(100, p.done / p.total * 100) + '%' : '';
+}
+function updateDeskInfo(spaces) {
+  const i = spaces.findIndex(s => s.isCurrent);
+  _deskInfo = i < 0 ? null : { index: spaces[i].index, total: spaces.length, hasPrev: i > 0, hasNext: i < spaces.length - 1 };
+  applyDeskInfo();
 }
 function refreshDeskLabel(force) {
   const now = Date.now();
-  if (!force && now - _deskInfoAt < 2000) return;
+  if (spaceBusy() || (!force && now - _deskInfoAt < 2000)) return;
   _deskInfoAt = now;
-  ipcRenderer.invoke('get-spaces').then(spaces => {
-    if (!Array.isArray(spaces) || !spaces.length) return;
-    let i = spaces.findIndex(s => s.isTin);
-    if (i < 0) i = spaces.findIndex(s => s.isCurrent);
-    if (i < 0) { _deskInfo = null; applyDeskInfo(); return; }
-    // フルスクリーンのアプリのデスクトップへは運べない (飛ばして先の通常デスクトップへは行ける)
-    _deskInfo = {
-      index: spaces[i].index, total: spaces.length,
-      hasPrev: spaces.slice(0, i).some(s => !s.isFullscreen),
-      hasNext: spaces.slice(i + 1).some(s => !s.isFullscreen),
-    };
-    applyDeskInfo();
-  }).catch(() => {});
+  ipcRenderer.invoke('get-spaces').then(updateDeskInfo).catch(() => updateDeskInfo([]));
 }
 window.addEventListener('focus', () => refreshDeskLabel(true));
-// Mission Control でデスクトップを足しても TiN には知らせが来ないので、見えている間は 3 秒ごとに読み直す
 setInterval(() => { if (!document.hidden) refreshDeskLabel(); }, 3000);
+
+function closeSpacePicker() {
+  if (!_spacePicker) return;
+  _spacePicker.remove();
+  _spacePicker = null;
+  document.removeEventListener('mousedown', spacePickerOutside, true);
+  window.removeEventListener('blur', closeSpacePicker);
+  window.removeEventListener('resize', closeSpacePicker);
+  notifyOverlay(document.body.classList.contains('drawer-open') || !!document.querySelector('#tin-command-backdrop.open'));
+  applyDeskInfo();
+}
+function spacePickerOutside(e) {
+  if (!_spacePicker.contains(e.target) && !e.target.closest('#space-label-btn')) closeSpacePicker();
+}
+async function toggleSpacePicker() {
+  if (_spacePicker) { closeSpacePicker(); return; }
+  if (spaceBusy()) return;
+  const popup = document.createElement('div');
+  popup.className = 'space-picker-popup';
+  popup.id = 'space-picker';
+  popup.setAttribute('role', 'menu');
+  popup.setAttribute('aria-label', 'ワークスペースの移動先');
+  _spacePicker = popup;
+  // 透明なグリッド領域でもメニューが背後の端末に隠れず、クリックが抜けないようにする。
+  notifyOverlay(true);
+  applyDeskInfo();
+  document.addEventListener('mousedown', spacePickerOutside, true);
+  window.addEventListener('blur', closeSpacePicker);
+  window.addEventListener('resize', closeSpacePicker);
+  const spaces = await ipcRenderer.invoke('get-spaces').catch(() => []);
+  if (popup !== _spacePicker) return;
+  updateDeskInfo(spaces);
+  const anchor = document.getElementById('space-label-btn');
+  if (!anchor || !_deskInfo) {
+    closeSpacePicker();
+    showToast('現在のデスクトップを確認できませんでした。TiN を前面にして再度お試しください', 'error', 5000);
+    return;
+  }
+  const line = (className, text = '') => {
+    const el = document.createElement('div');
+    el.className = className;
+    el.textContent = text;
+    popup.appendChild(el);
+    return el;
+  };
+  line('space-picker-title', 'まとめて移動');
+  line('space-picker-contents', carryContents());
+  line('space-picker-heading', process.platform === 'darwin' ? '移動先（このディスプレイ）' : '移動先');
+  const row = (text, mark, run) => {
+    const item = document.createElement('button');
+    item.className = 'space-picker-item';
+    item.setAttribute('role', 'menuitem');
+    const icon = document.createElement('span');
+    icon.className = 'sp-icon';
+    if (mark) icon.innerHTML = iconSvg(mark);
+    item.append(icon, document.createTextNode(text));
+    if (!run) {
+      item.disabled = true;
+      item.setAttribute('aria-current', 'true');
+      const state = document.createElement('span');
+      state.className = 'sp-current';
+      state.textContent = '現在';
+      item.appendChild(state);
+    } else item.addEventListener('click', () => { closeSpacePicker(); run(); });
+    popup.appendChild(item);
+    return item;
+  };
+  for (const sp of spaces) {
+    row(sp.label || 'デスクトップ ' + sp.index, sp.isCurrent ? 'check' : '',
+      sp.isCurrent ? null : () => moveWorkspaceSpace('push-to-space-to', { targetSpaceId: sp.id }));
+  }
+  if (process.platform === 'darwin') {
+    line('space-picker-sep').setAttribute('role', 'separator');
+    row(newDesktopTitle, 'plus', () => moveWorkspaceSpace('push-to-new-space'));
+    row('ここに集めて整列', 'refresh', () => ipcRenderer.invoke('retile-now'));
+  }
+  popup.addEventListener('keydown', e => {
+    if (e.key === 'Escape' || e.key === 'Tab') {
+      e.preventDefault();
+      closeSpacePicker();
+      document.getElementById('space-label-btn')?.focus();
+      return;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const choices = [...popup.querySelectorAll('button:enabled')];
+    const i = choices.indexOf(document.activeElement);
+    const j = e.key === 'Home' ? 0 : e.key === 'End' ? choices.length - 1 : i + (e.key === 'ArrowDown' ? 1 : -1);
+    choices[(j + choices.length) % choices.length]?.focus();
+  });
+  const rect = anchor.getBoundingClientRect();
+  document.body.appendChild(popup);
+  popup.style.top = (rect.bottom + 5) + 'px';
+  popup.style.left = Math.max(6, Math.min(rect.right - popup.offsetWidth, innerWidth - popup.offsetWidth - 6)) + 'px';
+  popup.tabIndex = -1;
+  (popup.querySelector('button:enabled') || popup).focus();
+}
+
+ipcRenderer.on('space-carry-progress', (_e, p) => {
+  _spaceProgress = p.phase === 'end' ? null : p;
+  if (_spaceProgress) closeSpacePicker();
+  applyDeskInfo();
+  renderSpaceProgress();
+});
+async function moveWorkspaceSpace(channel, args = {}) {
+  if (spaceBusy()) return;
+  closeSpacePicker();
+  _spaceRequestPending = true;
+  applyDeskInfo();
+  let r;
+  try { r = await ipcRenderer.invoke(channel, args); }
+  catch { r = { ok: false, message: 'デスクトップを移動できませんでした' }; }
+  finally {
+    _spaceRequestPending = false;
+    applyDeskInfo();
+    refreshDeskLabel(true);
+  }
+  reportSpaceCarry(r);
+  return r;
+}
+ipcRenderer.on('space-carry-result', (_e, r) => { reportSpaceCarry(r); refreshDeskLabel(true); });
 function reportSpaceCarry(r) {
   if (!r || r.nothing) return;
   if (r.ok) {
-    const n = (r.moved || []).length;
-    showToast(`デスクトップを移しました${n ? `（端末 ${n} 枚）` : ''}`);
-  } else if (r.failed && r.failed.length) {
-    const short = (t) => (t || '').split(' — ')[0].slice(0, 24) || '窓';
-    showToast(`${r.failed.length} 枚は運べませんでした: ` + r.failed.map(f => `${short(f.title)}（${f.reasonText || f.reason}）`).join('、'), 'error', 6000);
-  } else if (r.message) {
-    showToast(r.message, 'error', 5000);
+    const n = r.moved?.length || 0;
+    showToast(n ? 'ウィンドウ ' + n + ' 枚をまとめて移動しました' : 'ワークスペースを移動しました');
+    return;
   }
+  const first = r.failed?.[0];
+  const detail = first ? (first.title || 'ウィンドウ').slice(0, 24) + '（' + (first.reasonText || first.reason) + '）' : '';
+  const more = r.failed?.length > 1 ? ' ほか ' + (r.failed.length - 1) + ' 枚' : '';
+  showToast([r.message, detail + more].filter(Boolean).join('　') || 'デスクトップを移動できませんでした', 'error', 6500);
 }
 
 // ── 自動アップデート通知 (Windows) ──
@@ -3935,121 +4043,35 @@ function render() {
   flipVBtn.title = 'Flip ⇅ — グリッドの並びを上下反転（行高の比率もミラー）';
   flipVBtn.addEventListener('click', () => ipcRenderer.invoke('flip-grid', { axis: 'v' }));
   selector.appendChild(flipVBtn);
-  // ── デスクトップ移動「‹ デスクトップ 2/3 ›」──
-  // 以前は secondary-tool で隠れていて ⌘K からしか呼べなかった。文字付きで常に見せる。
-  // 番号は TiN が居るデスクトップ (refreshDeskLabel が get-spaces から取って書き換える)。
   const spaceGroup = document.createElement('div');
   spaceGroup.className = 'space-ctl';
-  const prevSpaceBtn = document.createElement('button');
-  prevSpaceBtn.className = 'grid-opt space-opt space-arrow';
-  prevSpaceBtn.id = 'space-prev-btn';
-  prevSpaceBtn.innerHTML = iconSvg('deskPrev');
-  prevSpaceBtn.title = '繋いだ端末ごと、左のデスクトップへ移す';
-  prevSpaceBtn.addEventListener('click', () => moveWorkspaceSpace('push-to-space', { direction: -1 }));
-  const nextSpaceBtn = document.createElement('button');
-  nextSpaceBtn.className = 'grid-opt space-opt space-arrow';
-  nextSpaceBtn.id = 'space-next-btn';
-  nextSpaceBtn.innerHTML = iconSvg('deskNext');
-  nextSpaceBtn.title = '繋いだ端末ごと、右のデスクトップへ移す';
-  nextSpaceBtn.addEventListener('click', () => moveWorkspaceSpace('push-to-space', { direction: +1 }));
-
-  // ── デスクトップを選んで移す (真ん中の「デスクトップ N」) ──
-  const spacePickerBtn = document.createElement('button');
-  spacePickerBtn.className = 'grid-opt space-opt space-label';
-  spacePickerBtn.id = 'space-label-btn';
-  spacePickerBtn.textContent = deskLabelText();
-  spacePickerBtn.title = 'デスクトップを選んで、繋いだ端末ごと移す';
-  let _spacePickerPopup = null;
-  function closeSpacePicker() {
-    if (_spacePickerPopup) { _spacePickerPopup.remove(); _spacePickerPopup = null; }
-    document.removeEventListener('mousedown', _spacePickerOutside);
+  const spaceButton = (id, className, title, action) => {
+    const button = document.createElement('button');
+    button.className = 'grid-opt space-opt ' + className;
+    button.id = 'space-' + id + '-btn';
+    button.title = title;
+    button.setAttribute('aria-label', title);
+    button.addEventListener('click', action);
+    spaceGroup.appendChild(button);
+    return button;
+  };
+  spaceButton('prev', 'space-arrow', '左のデスクトップへまとめて移動',
+    () => moveWorkspaceSpace('push-to-space', { direction: -1 })).innerHTML = iconSvg('deskPrev');
+  const picker = spaceButton('label', 'space-label', '移動先のデスクトップを選ぶ', toggleSpacePicker);
+  picker.setAttribute('aria-haspopup', 'menu');
+  picker.setAttribute('aria-controls', 'space-picker');
+  picker.innerHTML = iconSvg('desk', 'class="sl-icon"') + '<span class="sl-word"></span><span class="sl-num"></span>';
+  spaceButton('next', 'space-arrow', '右のデスクトップへまとめて移動',
+    () => moveWorkspaceSpace('push-to-space', { direction: 1 })).innerHTML = iconSvg('deskNext');
+  if (process.platform === 'darwin') {
+    spaceButton('add', 'space-add', newDesktopTitle, () => moveWorkspaceSpace('push-to-new-space')).innerHTML = iconSvg('plus');
   }
-  function _spacePickerOutside(e) {
-    if (_spacePickerPopup && !_spacePickerPopup.contains(e.target) && e.target !== spacePickerBtn) closeSpacePicker();
-  }
-  spacePickerBtn.addEventListener('click', async (e) => {
-    if (_spacePickerPopup) { closeSpacePicker(); return; }
-    const spaces = await ipcRenderer.invoke('get-spaces');
-    if (!spaces || !spaces.length) { spacePickerBtn.title = 'Spaceリスト取得失敗'; return; }
-
-    _spacePickerPopup = document.createElement('div');
-    _spacePickerPopup.className = 'space-picker-popup';
-    spaces.forEach(sp => {
-      const item = document.createElement('button');
-      item.className = 'space-picker-item' + (sp.isCurrent ? ' current' : '') + (sp.isFullscreen ? ' fullscreen' : '');
-      if (sp.isFullscreen) { item.disabled = true; item.title = 'フルスクリーンのアプリのデスクトップへは移せません'; }
-      const num = document.createElement('span');
-      num.className = 'sp-num';
-      num.textContent = sp.index;
-      item.appendChild(num);
-      item.appendChild(document.createTextNode(sp.label || (sp.isFullscreen ? 'フルスクリーン' : `Desktop ${sp.index}`)));
-      if (sp.isCurrent) item.appendChild(Object.assign(document.createElement('span'), { textContent: ' ✓', style: 'opacity:.4;font-size:9px' }));
-      item.addEventListener('click', async () => {
-        closeSpacePicker();
-        spacePickerBtn.disabled = true;
-        await moveWorkspaceSpace('push-to-space-to', { targetSpaceId: sp.id, targetIndex: sp.index });
-        spacePickerBtn.disabled = false;
-      });
-      _spacePickerPopup.appendChild(item);
-    });
-
-    // ボタン直下に配置
-    const rect = spacePickerBtn.getBoundingClientRect();
-    _spacePickerPopup.style.top = (rect.bottom + 4) + 'px';
-    _spacePickerPopup.style.right = (window.innerWidth - rect.right) + 'px';
-    document.body.appendChild(_spacePickerPopup);
-    setTimeout(() => document.addEventListener('mousedown', _spacePickerOutside), 0);
-  });
-  spaceGroup.append(prevSpaceBtn, spacePickerBtn, nextSpaceBtn);
-  // デスクトップを足した・消した直後でも、押そうとした時点の並びで ‹ › を判定する
   spaceGroup.addEventListener('mouseenter', () => refreshDeskLabel(true));
   selector.appendChild(spaceGroup);
-  applyDeskInfo();
-  refreshDeskLabel();
-  // #12/#14: Windows は VirtualDesktopAccessor.dll がロードできた時だけ Space UI を出す。
-  // DLL 無し(既定)では capability OFF → 動かない Space ボタンを隠す。
-  // mac は常時表示。capability は main の 'space-capability' で判定。
   if (process.platform === 'win32') {
     spaceGroup.style.display = 'none';
-    ipcRenderer.invoke('space-capability')
-      .then(cap => { if (cap) spaceGroup.style.display = ''; })
-      .catch(() => {});
+    ipcRenderer.invoke('space-capability').then(cap => { if (cap) spaceGroup.style.display = ''; }).catch(() => {});
   }
-
-  // ── yabai SA 状態インジケーター ──
-  const saBtn = document.createElement('button');
-  saBtn.className = 'grid-opt secondary-tool';
-  saBtn.innerHTML = iconSvg('integration');
-  saBtn.title = 'yabai SA 状態確認中...';
-  saBtn.style.opacity = '0.3';
-  // yabai は macOS 専用。Windows では SA インジケーターを出さない。
-  if (process.platform !== 'win32') selector.appendChild(saBtn);
-
-  // SA 状態を非同期で確認してインジケーターを更新
-  (async () => {
-    try {
-      const status = await ipcRenderer.invoke('get-yabai-sa-status');
-      if (status.saActive) {
-        saBtn.textContent = '✓';
-        saBtn.title = 'yabai 起動中 — Space 移動は SA ロード状況に依存します（sudo yabai --load-sa）';
-        saBtn.style.color = '#2a9d2a';
-        saBtn.style.opacity = '0.7';
-      } else {
-        saBtn.textContent = '!';
-        saBtn.style.color = '#c0392b';
-        saBtn.style.opacity = '0.8';
-        saBtn.title = status.running
-          ? 'yabai SA 未ロード — クリックしてセットアップ手順を確認'
-          : 'yabai 未検出 — クリックしてセットアップ手順を確認';
-        saBtn.addEventListener('click', () => {
-          const msg = status.running
-            ? `yabai は動作していますが Scripting Addition (SA) が未ロードです。\n\nターミナルで以下を実行してください:\n\n  sudo yabai --load-sa\n\n再起動後も有効にするには yabai の設定ファイル (~/.config/yabai/yabairc) に\n以下を追加し、LaunchAgent として登録してください:\n\n  yabai -m signal --add event=dock_did_restart action="sudo yabai --load-sa"`
-            : `yabai がインストールされていません。\n\nHomebrew でインストール:\n  brew install koekeishiya/formulae/yabai\n\nインストール後に yabai を起動して SA をロード:\n  yabai --start-service\n  sudo yabai --load-sa`;
-          require('electron').ipcRenderer.invoke('show-message', { message: msg });
-        });
-      }
-    } catch {}
-  })();
 
   // ── Groupy タブバー (row2) ──
   if (_titlebarGrid) {
@@ -4166,6 +4188,8 @@ function render() {
     gridTitle.appendChild(selector);
   }
   _gridSection.appendChild(gridTitle);
+  applyDeskInfo();
+  refreshDeskLabel();
 
   // GRID dots strip — slot 状態を 1 行で可視化
   // slot→entry マップ (pty / ext を統合)

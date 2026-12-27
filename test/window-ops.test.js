@@ -38,6 +38,18 @@ test('list: 同時の頼みは 1 回にまとめ、短い間は使い回す。�
   assert.strictEqual(calls.filter(x => x === 'list').length, 3, '動かしたら取り直す');
 });
 
+test('list: 運搬用の fresh は進行中の一覧も最小化前のキャッシュも使わない', async () => {
+  const { ax, calls, flush } = fakeAx();
+  const ops = createWindowOps(ax, { now: () => 1000 });
+  const first = ops.list(), current = ops.list({ fresh: true });
+  await flush();
+  await Promise.all([first, current]);
+  const afterHide = ops.list({ fresh: true });
+  await flush();
+  await afterHide;
+  assert.deepStrictEqual(calls, ['list', 'list', 'list']);
+});
+
 test('moveLatest: 書いている途中の頼みは窓ごとに最新だけ残す。大きさの頼みは位置だけの頼みで消さない', async () => {
   const { ax, calls, flush } = fakeAx();
   const ops = createWindowOps(ax);
