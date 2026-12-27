@@ -26,7 +26,7 @@ app.whenReady().then(async () => {
   const js = code => ws.webContents.executeJavaScript(code, true);
   ws.setBounds(JOB.bounds);
   await js(`ipcRenderer.send('rename-workspace', { name: 'テスト用 TiN' })`);
-  await js(`ipcRenderer.invoke('set-grid-size', { cols: 3, rows: 2 })`);
+  await js(`ipcRenderer.invoke('set-grid-size', ${JOB.many ? '{ cols: 4, rows: 4 }' : '{ cols: 3, rows: 2 }'})`);
   await sleep(400);
   const all = ax.listWindowsAllSpaces();
   for (const wn of JOB.snap) {
@@ -64,7 +64,14 @@ app.whenReady().then(async () => {
     check(`${label}: 上部バーの番号`, await js(`document.getElementById('space-label-btn').textContent.trim()`).then(t => { say('  表示', t); return !/移動中|追加中/.test(t); }));
     return to;
   };
-  if (JOB.auto) {
+  if (JOB.auto && JOB.many) {
+    const home = spaceOf(wid);
+    for (const n of [1, 2]) {
+      await press(`› 右へ (${n} 回目)`, `document.getElementById('space-next-btn').click()`, (a, b) => b && b !== a);
+      await press(`‹ 左へ (${n} 回目)`, `document.getElementById('space-prev-btn').click()`, home);
+    }
+    say(`DONE ${total - failed}/${total}`);
+  } else if (JOB.auto) {
     const home = spaceOf(wid);
     const right = await press('› 右へ', `document.getElementById('space-next-btn').click()`, (a, b) => b && b !== a, 'moving.png');
     await press('‹ 左へ', `document.getElementById('space-prev-btn').click()`, home);
