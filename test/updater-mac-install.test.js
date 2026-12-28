@@ -195,7 +195,9 @@ test('verifyDownload: 大きさか SHA-256 が Release と違えば例外', () =
 
 test('downloadTo: 途中で接続が切れたら待ち続けずに失敗する', async () => {
   const root = tmpdir();
+  let reached = false;
   const server = http.createServer((req, res) => {
+    reached = true;
     res.writeHead(200, { 'content-length': '1000' });
     res.write('x'.repeat(100));
     setTimeout(() => res.destroy(), 20);
@@ -203,5 +205,7 @@ test('downloadTo: 途中で接続が切れたら待ち続けずに失敗する',
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   try {
     await assert.rejects(downloadTo(`http://127.0.0.1:${server.address().port}/a.zip`, path.join(root, 'a.zip')));
+    assert.ok(reached, 'サーバーに届く前の失敗では、途中で切れたことを試せていない');
+    assert.ok(!fs.existsSync(path.join(root, 'a.zip')), '途中までのファイルを残さない');
   } finally { server.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
