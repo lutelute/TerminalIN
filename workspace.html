@@ -2114,22 +2114,22 @@ function makeHotkeyField(id, currentAcc) {
   field.id = id;
   field.dataset.acc = currentAcc || '';
   field.tabIndex = 0;
-  field.style.cssText = 'min-width:90px;padding:3px 8px;border:1px solid rgba(0,0,0,0.2);border-radius:4px;' +
-    'font-size:12px;font-family:"SF Mono",monospace;cursor:pointer;text-align:center;background:#fff;' +
-    'color:rgba(0,0,0,0.75);user-select:none;';
+  field.style.cssText = 'min-width:90px;padding:3px 8px;border:1px solid var(--tin-ctl-line);border-radius:4px;' +
+    'font-size:12px;font-family:"SF Mono",monospace;cursor:pointer;text-align:center;background:var(--tin-field);' +
+    'color:var(--tin-text);user-select:none;';
   field.textContent = accToDisplay(currentAcc);
   const clr = document.createElement('button');
   clr.textContent = '✕';
-  clr.style.cssText = 'font-size:10px;border:none;background:none;cursor:pointer;color:rgba(0,0,0,0.4);padding:2px 4px;';
+  clr.style.cssText = 'font-size:10px;border:none;background:none;cursor:pointer;padding:2px 4px;';
 
   field.addEventListener('focus', () => {
-    field.style.borderColor = 'rgba(37,99,235,0.7)';
+    field.style.borderColor = 'var(--tin-cyan)';
     field.textContent = '…キーを押してください';
-    field.style.color = 'rgba(0,0,0,0.4)';
+    field.style.color = 'var(--tin-text-3)';
   });
   field.addEventListener('blur', () => {
-    field.style.borderColor = 'rgba(0,0,0,0.2)';
-    field.style.color = 'rgba(0,0,0,0.75)';
+    field.style.borderColor = 'var(--tin-ctl-line)';
+    field.style.color = 'var(--tin-text)';
     field.textContent = accToDisplay(field.dataset.acc);
   });
   field.addEventListener('keydown', (e) => {
@@ -2139,7 +2139,7 @@ function makeHotkeyField(id, currentAcc) {
     if (!acc) return;
     field.dataset.acc = acc;
     field.textContent = accToDisplay(acc);
-    field.style.color = 'rgba(0,0,0,0.75)';
+    field.style.color = 'var(--tin-text)';
     field.blur();
   });
   clr.addEventListener('click', () => {
@@ -2202,23 +2202,23 @@ async function openPreferences() {
     <label style="display:flex;align-items:center;margin-bottom:4px;">
       <input type="checkbox" id="pref-sticky" style="margin-right:8px;">全 Space に追従 (sticky)
     </label>
-    <div style="font-size:11px;color:rgba(200,60,40,0.8);margin-bottom:14px;padding-left:20px;">
+    <div style="font-size:11px;color:var(--tin-red);margin-bottom:14px;padding-left:20px;">
       ⚠ ON にすると他アプリが重くなる場合があります
     </div>
     <div style="border-top:1px solid rgba(0,0,0,0.08);margin:0 -4px 12px;padding-top:12px;">
-      <div style="font-weight:600;font-size:12px;color:rgba(0,0,0,0.5);text-transform:uppercase;letter-spacing:.05em;margin-bottom:10px;">
+      <div class="pref-section-label" style="margin-bottom:10px;">
         グローバルホットキー
       </div>
       <div id="pref-hk-rows" style="display:grid;grid-template-columns:1fr auto;gap:6px 10px;align-items:center;"></div>
     </div>
     <div style="border-top:1px solid rgba(0,0,0,0.08);margin:0 -4px 12px;padding-top:12px;">
-      <div style="font-weight:600;font-size:12px;color:rgba(0,0,0,0.5);text-transform:uppercase;letter-spacing:.05em;margin-bottom:10px;">
+      <div class="pref-section-label" style="margin-bottom:10px;">
         パネル
       </div>
       <button id="pref-open-snapinfo" style="display:flex;align-items:center;gap:8px;padding:6px 12px;border:1px solid rgba(0,0,0,0.15);border-radius:6px;background:#fff;cursor:pointer;font-size:12px;">
         ${iconSvg('drawer', 'width="14" height="14"')}<span>Snap Info をフローティング表示</span>
       </button>
-      <div style="font-size:11px;color:rgba(0,0,0,0.4);padding-left:2px;line-height:1.5;margin-top:6px;margin-bottom:4px;">
+      <div style="font-size:11px;color:var(--tin-text-2);padding-left:2px;line-height:1.5;margin-top:6px;margin-bottom:4px;">
         全 Workspace のスナップ状態を常時表示する小窓を開きます (最前面固定・クリックで前面化)。
       </div>
     </div>
@@ -2239,14 +2239,14 @@ async function openPreferences() {
       </div>
     </div>
     <div style="border-top:1px solid rgba(0,0,0,0.08);margin:0 -4px 14px;padding-top:12px;">
-      <div style="font-weight:600;font-size:12px;color:rgba(0,0,0,0.5);text-transform:uppercase;letter-spacing:.05em;margin-bottom:10px;">
+      <div class="pref-section-label" style="margin-bottom:10px;">
         Developer
       </div>
       <label style="display:flex;align-items:center;margin-bottom:6px;gap:8px;">
         <input type="checkbox" id="pref-orch-api">
         <span>Orchestration API を有効化</span>
       </label>
-      <div id="pref-orch-desc" style="font-size:11px;color:rgba(0,0,0,0.4);padding-left:20px;line-height:1.5;margin-bottom:4px;">
+      <div id="pref-orch-desc" style="font-size:11px;color:var(--tin-text-2);padding-left:20px;line-height:1.5;margin-bottom:4px;">
         外部スクリプトから TiN を制御できる REST API を<br>
         localhost:37123 で公開します。
       </div>
@@ -2302,7 +2302,7 @@ async function openPreferences() {
   if (settings.orchApi) {
     const s = panel.querySelector('#pref-orch-status');
     s.style.display = 'block';
-    s.style.color = 'rgba(30,140,80,0.9)';
+    s.style.color = 'var(--tin-green)';
     s.textContent = '稼働中 — http://127.0.0.1:37123';
   }
 
@@ -2319,7 +2319,7 @@ async function openPreferences() {
   ];
   for (const { key, label } of hkDefs) {
     const lbl = document.createElement('div');
-    lbl.style.cssText = 'font-size:12px;color:rgba(0,0,0,0.65);';
+    lbl.style.cssText = 'font-size:12px;color:var(--tin-text-2);';
     lbl.textContent = label;
     hkRows.appendChild(lbl);
     hkRows.appendChild(makeHotkeyField(`pref-hk-${key}`, hk[key]));
@@ -5131,9 +5131,9 @@ function showHotkeyHelp() {
   html += '<table style="width:100%;border-collapse:collapse;">';
   for (const [k, v] of rows) {
     if (v === null) {
-      html += `<tr><td colspan="2" style="padding:8px 0 4px;font-weight:600;font-size:11px;color:rgba(0,0,0,0.4);text-transform:uppercase;letter-spacing:.05em;">${k}</td></tr>`;
+      html += `<tr><td colspan="2" style="padding:8px 0 4px;font-weight:600;font-size:11px;color:var(--tin-text-3);text-transform:uppercase;letter-spacing:.05em;">${k}</td></tr>`;
     } else {
-      html += `<tr><td style="padding:3px 12px 3px 0;font-family:'SF Mono',monospace;font-size:12px;white-space:nowrap;color:rgba(37,99,235,0.9);">${k}</td><td style="padding:3px 0;color:rgba(0,0,0,0.75);">${v}</td></tr>`;
+      html += `<tr><td style="padding:3px 12px 3px 0;font-family:'SF Mono',monospace;font-size:12px;white-space:nowrap;color:var(--tin-cyan);">${k}</td><td style="padding:3px 0;color:var(--tin-text-2);">${v}</td></tr>`;
     }
   }
   html += '</table>';
