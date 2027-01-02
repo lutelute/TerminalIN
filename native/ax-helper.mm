@@ -7,6 +7,9 @@
 #import <ApplicationServices/ApplicationServices.h>
 #include <node_api.h>
 #include <dlfcn.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -213,40 +216,60 @@ static napi_value ListWindowsAsync(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+// AX の窓の番号 (CGWindowID)。読めなければ 0。
+// _AXUIElementGetWindow は要素の中の番号を読むだけで相手のアプリに問い合わせない。AXWindowID 属性は
+// 1 枚ごとに問い合わせになるので、読めなかったときだけ使う。
+static CGWindowID axWindowIdOf(AXUIElementRef win) {
+    CGWindowID wid = 0;
+    if (_AXUIElementGetWindow(win, &wid) == kAXErrorSuccess && wid) return wid;
+    wid = 0;
+    CFTypeRef widRef = NULL;
+    if (AXUIElementCopyAttributeValue(win, CFSTR("AXWindowID"), &widRef) == kAXErrorSuccess && widRef) {
+        if (CFGetTypeID(widRef) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)widRef, kCFNumberSInt32Type, &wid);
+        CFRelease(widRef);
+    }
+    return wid;
+}
+// windows 配列と同じ並びの番号。まとめて動かすとき、窓ごとに読み直さないようアプリごとに 1 回だけ作る。
+static std::vector<CGWindowID> axWindowIds(CFArrayRef windows) {
+    std::vector<CGWindowID> ids;
+    CFIndex count = windows ? CFArrayGetCount(windows) : 0;
+    ids.reserve(count);
+    for (CFIndex i = 0; i < count; i++) ids.push_back(axWindowIdOf((AXUIElementRef)CFArrayGetValueAtIndex(windows, i)));
+    return ids;
+}
+
 // ── AX ヘルパー: windows 配列から対象を見つける (AX fetch 済み前提) ──
 // batch 呼び出し時に同一 pid のウィンドウリストを使い回すために分離。
-static AXUIElementRef findAXWindowInList(CFArrayRef windows, int windowNumber, const char *title, int windowIndex) {
+//
+// 番号で見つからないときの代用 (題名・位置・並び順) は、**番号が読めなかった窓だけ**を相手にする。
+// kAXWindows は今見えているデスクトップの窓しか返さないので、別のデスクトップに居る窓は必ず番号で
+// 見つからない。そこで「位置が同じ窓」を代用すると、TiN を 2 つ別々のデスクトップに置いたとき、
+// 見えない側の並べ直しが、見えている側の同じ位置の窓を掴んで自分のマスの大きさに縮めていた
+// (2027-01-02 実測: 3×2 の 6 枚が全部 6×4 のマスの大きさ 562×329 になった。読み戻しも同じ窓を
+// 見るので成功と記録され、気づけなかった)。番号が読めて違っている窓は、確実に別の窓。
+static AXUIElementRef findAXWindowInList(CFArrayRef windows, const std::vector<CGWindowID> &ids, int windowNumber, const char *title, int windowIndex) {
     if (!windows) return NULL;
     CFIndex count = CFArrayGetCount(windows);
 
     // 1. windowNumber (CGWindowID) でマッチ
-    // AXWindowID (公式属性, macOS 10.15+) を優先、失敗時は _AXUIElementGetWindow にフォールバック
+    bool anyUnknown = false;
     for (CFIndex i = 0; i < count; i++) {
+        if (ids[i] == 0) { anyUnknown = true; continue; }
+        if (ids[i] != (CGWindowID)windowNumber) continue;
         AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
-        CGWindowID wid = 0;
-        bool matched = false;
-
-        CFTypeRef widRef = NULL;
-        if (AXUIElementCopyAttributeValue(win, CFSTR("AXWindowID"), &widRef) == kAXErrorSuccess && widRef) {
-            if (CFGetTypeID(widRef) == CFNumberGetTypeID()) {
-                CFNumberGetValue((CFNumberRef)widRef, kCFNumberSInt32Type, &wid);
-            }
-            CFRelease(widRef);
-            matched = (wid == (CGWindowID)windowNumber);
-        }
-        if (!matched) {
-            wid = 0;
-            if (_AXUIElementGetWindow(win, &wid) == kAXErrorSuccess) {
-                matched = (wid == (CGWindowID)windowNumber);
-            }
-        }
-        if (matched) { CFRetain(win); return win; }
+        CFRetain(win);
+        return win;
     }
+    const bool haveNumber = windowNumber > 0;
+    if (haveNumber && !anyUnknown) return NULL;
+    auto otherWindow = [&](CFIndex i) { return haveNumber && ids[i] != 0; };
 
     // 2. title でマッチ
     if (title && strlen(title) > 0) {
         NSString *targetTitle = [NSString stringWithUTF8String:title];
         for (CFIndex i = 0; i < count; i++) {
+            if (otherWindow(i)) continue;
             AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
             CFTypeRef titleRef = NULL;
             if (AXUIElementCopyAttributeValue(win, kAXTitleAttribute, &titleRef) == kAXErrorSuccess) {
@@ -278,6 +301,7 @@ static AXUIElementRef findAXWindowInList(CFArrayRef windows, int windowNumber, c
 
         if (cgPos.x > -99990) {
             for (CFIndex i = 0; i < count; i++) {
+                if (otherWindow(i)) continue;
                 AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
                 CFTypeRef posRef = NULL;
                 if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &posRef) == kAXErrorSuccess) {
@@ -294,7 +318,7 @@ static AXUIElementRef findAXWindowInList(CFArrayRef windows, int windowNumber, c
     }
 
     // 4. windowIndex フォールバック
-    if (windowIndex >= 0 && windowIndex < (int)count) {
+    if (windowIndex >= 0 && windowIndex < (int)count && !otherWindow(windowIndex)) {
         AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(windows, windowIndex);
         CFRetain(win);
         return win;
@@ -311,7 +335,7 @@ static AXUIElementRef findAXWindow(pid_t pid, int windowNumber, const char *titl
         CFRelease(appRef);
         return NULL;
     }
-    AXUIElementRef result = findAXWindowInList((CFArrayRef)windowsRef, windowNumber, title, windowIndex);
+    AXUIElementRef result = findAXWindowInList((CFArrayRef)windowsRef, axWindowIds((CFArrayRef)windowsRef), windowNumber, title, windowIndex);
     CFRelease(windowsRef);
     CFRelease(appRef);
     return result;
@@ -361,15 +385,17 @@ static std::vector<MoveResult> doMoveWindows(const std::vector<MoveCmd> &cmds, b
     // 同一 pid のウィンドウ一覧を使い回すためのキャッシュ。
     // sidebar drag 時に 4 ウィンドウを同一 pid で処理するケースで AX 列挙を 4→1 に削減。
     // eui: そのアプリの AXEnhancedUserInterface を一時的に切ったか (最後に戻す)
-    struct AppCache { pid_t pid; AXUIElementRef appRef; CFArrayRef windowsRef; bool eui; };
+    struct AppCache { pid_t pid; AXUIElementRef appRef; CFArrayRef windowsRef; bool eui; std::vector<CGWindowID> ids; };
     AppCache cache[16] = {};
+    static const std::vector<CGWindowID> noIds;
     int cacheSize = 0;
 
     for (const MoveCmd &c : cmds) {
         CFArrayRef windowsRef = NULL;
+        const std::vector<CGWindowID> *ids = &noIds;
         bool cacheHit = false;
         for (int ci = 0; ci < cacheSize; ci++) {
-            if (cache[ci].pid == c.pid) { windowsRef = cache[ci].windowsRef; cacheHit = true; break; }
+            if (cache[ci].pid == c.pid) { windowsRef = cache[ci].windowsRef; ids = &cache[ci].ids; cacheHit = true; break; }
         }
         if (!cacheHit) {
             AXUIElementRef appRef = AXUIElementCreateApplication(c.pid);
@@ -378,7 +404,7 @@ static std::vector<MoveResult> doMoveWindows(const std::vector<MoveCmd> &cmds, b
             CFTypeRef wRef = NULL;
             if (AXUIElementCopyAttributeValue(appRef, kAXWindowsAttribute, &wRef) != kAXErrorSuccess) {
                 CFRelease(appRef);
-                if (cacheSize < 16) cache[cacheSize++] = { c.pid, NULL, NULL, false };
+                if (cacheSize < 16) cache[cacheSize++] = { c.pid, NULL, NULL, false, {} };
                 wRef = NULL;
             } else {
                 windowsRef = (CFArrayRef)wRef;
@@ -394,7 +420,7 @@ static std::vector<MoveResult> doMoveWindows(const std::vector<MoveCmd> &cmds, b
                         CFRelease(ev);
                     }
                 }
-                if (cacheSize < 16) cache[cacheSize++] = { c.pid, appRef, windowsRef, eui };
+                if (cacheSize < 16) { cache[cacheSize++] = { c.pid, appRef, windowsRef, eui, axWindowIds(windowsRef) }; ids = &cache[cacheSize - 1].ids; }
                 else {
                     if (eui) AXUIElementSetAttributeValue(appRef, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
                     CFRelease(appRef); CFRelease(windowsRef); windowsRef = NULL;
@@ -402,7 +428,7 @@ static std::vector<MoveResult> doMoveWindows(const std::vector<MoveCmd> &cmds, b
             }
         }
 
-        AXUIElementRef win = windowsRef ? findAXWindowInList(windowsRef, c.wn, c.title.c_str(), c.windowIndex) : NULL;
+        AXUIElementRef win = windowsRef ? findAXWindowInList(windowsRef, *ids, c.wn, c.title.c_str(), c.windowIndex) : NULL;
         if (!win) {
             if (detail) results.push_back({ c.wn, false, 0, 0, 0, 0, 0, 0 });
             continue;
@@ -537,14 +563,16 @@ static napi_value MoveWindowsAsync(napi_env env, napi_callback_info info) {
 static int doRaiseWindows(const std::vector<MoveCmd> &cmds) {
     int raised = 0;
     // MoveWindows と同じ per-pid キャッシュ
-    struct AppCache { pid_t pid; AXUIElementRef appRef; CFArrayRef windowsRef; };
+    struct AppCache { pid_t pid; AXUIElementRef appRef; CFArrayRef windowsRef; std::vector<CGWindowID> ids; };
     AppCache cache[16] = {};
+    static const std::vector<CGWindowID> noIds;
     int cacheSize = 0;
     for (const MoveCmd &c : cmds) {
         CFArrayRef windowsRef = NULL;
+        const std::vector<CGWindowID> *ids = &noIds;
         bool cacheHit = false;
         for (int ci = 0; ci < cacheSize; ci++) {
-            if (cache[ci].pid == c.pid) { windowsRef = cache[ci].windowsRef; cacheHit = true; break; }
+            if (cache[ci].pid == c.pid) { windowsRef = cache[ci].windowsRef; ids = &cache[ci].ids; cacheHit = true; break; }
         }
         if (!cacheHit) {
             AXUIElementRef appRef = AXUIElementCreateApplication(c.pid);
@@ -552,15 +580,15 @@ static int doRaiseWindows(const std::vector<MoveCmd> &cmds) {
             CFTypeRef wRef = NULL;
             if (AXUIElementCopyAttributeValue(appRef, kAXWindowsAttribute, &wRef) != kAXErrorSuccess) {
                 CFRelease(appRef);
-                if (cacheSize < 16) cache[cacheSize++] = { c.pid, NULL, NULL };
+                if (cacheSize < 16) cache[cacheSize++] = { c.pid, NULL, NULL, {} };
                 continue;
             }
             windowsRef = (CFArrayRef)wRef;
-            if (cacheSize < 16) cache[cacheSize++] = { c.pid, appRef, windowsRef };
+            if (cacheSize < 16) { cache[cacheSize++] = { c.pid, appRef, windowsRef, axWindowIds(windowsRef) }; ids = &cache[cacheSize - 1].ids; }
             else { CFRelease(appRef); CFRelease(windowsRef); continue; }
         }
         if (!windowsRef) continue;
-        AXUIElementRef win = findAXWindowInList(windowsRef, c.wn, c.title.c_str(), c.windowIndex);
+        AXUIElementRef win = findAXWindowInList(windowsRef, *ids, c.wn, c.title.c_str(), c.windowIndex);
         if (!win) continue;
         AXUIElementSetMessagingTimeout(win, AX_APP_TIMEOUT);
         if (AXUIElementPerformAction(win, kAXRaiseAction) == kAXErrorSuccess) raised++;
@@ -1267,6 +1295,91 @@ static napi_value ListWindowsAllSpaces(napi_env env, napi_callback_info info) {
     return result;
 }
 
+// ── コマンド名 name のプロセスが動いている端末 (tty) の一覧 ──
+// `ps -axo tty,command` の代わり。ps は全プロセス (実測 1,800) の情報を整形するので 1 回に CPU 0.5 秒かかり、
+// 混んでいると 3 秒の時間切れで落ちて状態の色が止まっていた。ここは端末に付いたプロセスの引数だけを読む (約 40ms)。
+// 名前は ps と同じく argv[0] の最初の語の末尾で見る (claude は実体のファイル名が版番号なので p_comm では分からない)。
+static std::vector<std::string> doTtysRunning(const std::string &name) {
+    std::vector<std::string> out;
+    int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
+    size_t size = 0;
+    if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0) return out;
+    size += size / 4;   // 読むまでの間に増える分
+    std::vector<char> buf(size);
+    if (sysctl(mib, 3, buf.data(), &size, NULL, 0) != 0) return out;
+    int argMax = 0; size_t amSize = sizeof(argMax);
+    int am[2] = { CTL_KERN, KERN_ARGMAX };
+    if (sysctl(am, 2, &argMax, &amSize, NULL, 0) != 0 || argMax <= 0) return out;
+    std::vector<char> args(argMax);
+    std::set<dev_t> seen;
+    const struct kinfo_proc *procs = (const struct kinfo_proc *)buf.data();
+    const size_t n = size / sizeof(struct kinfo_proc);
+    for (size_t i = 0; i < n; i++) {
+        const dev_t dev = procs[i].kp_eproc.e_tdev;
+        if (dev == NODEV || seen.count(dev)) continue;
+        int q[3] = { CTL_KERN, KERN_PROCARGS2, procs[i].kp_proc.p_pid };
+        size_t len = args.size();
+        if (sysctl(q, 3, args.data(), &len, NULL, 0) != 0 || len <= sizeof(int)) continue;
+        // 並び: argc (int) / 実行ファイルのパス / NUL の詰め物 / argv[0] / ...
+        size_t o = sizeof(int);
+        while (o < len && args[o]) o++;
+        while (o < len && !args[o]) o++;
+        while (o < len && args[o] == ' ') o++;
+        size_t e = o;
+        while (e < len && args[e] && args[e] != ' ') e++;
+        std::string cmd(args.data() + o, e - o);
+        const size_t slash = cmd.rfind('/');
+        if (slash != std::string::npos) cmd = cmd.substr(slash + 1);
+        if (cmd != name) continue;
+        seen.insert(dev);
+        char dn[64];
+        if (devname_r(dev, S_IFCHR, dn, sizeof(dn))) out.push_back(dn);
+    }
+    return out;
+}
+
+struct TtysJob { std::string name; std::vector<std::string> ttys; napi_deferred deferred; napi_threadsafe_function tsfn; };
+static void ttysJobDone(napi_env env, napi_value, void *, void *data) {
+    TtysJob *job = (TtysJob *)data;
+    if (env) {
+        napi_value arr, v; napi_create_array(env, &arr);
+        for (uint32_t i = 0; i < job->ttys.size(); i++) {
+            napi_create_string_utf8(env, job->ttys[i].c_str(), NAPI_AUTO_LENGTH, &v);
+            napi_set_element(env, arr, i, v);
+        }
+        napi_resolve_deferred(env, job->deferred, arr);
+    }
+    delete job;
+}
+// ttysRunningAsync(name) → Promise<string[]> ('ttys012' の形)
+static napi_value TtysRunningAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    char name[128] = ""; size_t nameLen = 0;
+    if (argc >= 1) napi_get_value_string_utf8(env, args[0], name, sizeof(name), &nameLen);
+    TtysJob *job = new TtysJob();
+    job->name = name;
+    napi_value promise, resName;
+    napi_create_promise(env, &job->deferred, &promise);
+    napi_create_string_utf8(env, "tin.ttys", NAPI_AUTO_LENGTH, &resName);
+    if (napi_create_threadsafe_function(env, NULL, NULL, resName, 0, 1, NULL, NULL, NULL, ttysJobDone, &job->tsfn) != napi_ok) {
+        napi_value err, msg;
+        napi_create_string_utf8(env, "threadsafe function", NAPI_AUTO_LENGTH, &msg);
+        napi_create_error(env, NULL, msg, &err);
+        napi_reject_deferred(env, job->deferred, err);
+        delete job;
+        return promise;
+    }
+    napi_threadsafe_function tsfn = job->tsfn;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool { job->ttys = doTtysRunning(job->name); }
+        napi_call_threadsafe_function(tsfn, job, napi_tsfn_blocking);
+        napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+    });
+    return promise;
+}
+
 // ── AX 経由で PID のウィンドウ番号一覧を取得 ──
 // transparent ウィンドウは CGWindowList に出ないため AXUIElement で取得する。
 //
@@ -1940,6 +2053,9 @@ static napi_value Init(napi_env env, napi_value exports) {
 
     napi_create_function(env, NULL, 0, GetWindowNumbersByPid, NULL, &fn);
     napi_set_named_property(env, exports, "getWindowNumbersByPid", fn);
+
+    napi_create_function(env, NULL, 0, TtysRunningAsync, NULL, &fn);
+    napi_set_named_property(env, exports, "ttysRunningAsync", fn);
 
     napi_create_function(env, NULL, 0, GetWindowIdFromHandle, NULL, &fn);
     napi_set_named_property(env, exports, "getWindowIdFromHandle", fn);
