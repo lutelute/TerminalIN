@@ -466,10 +466,11 @@ function atomicWriteJSONSync(filePath, obj) {
 
 // 非同期版: 通常時はこちらを使い event loop をブロックしない
 const fsP = fs.promises;
+let _tmpSeq = 0;
 async function atomicWriteJSON(filePath, obj) {
   try {
     ensureIntegrationDir();
-    const tmp = filePath + '.tmp';
+    const tmp = `${filePath}.${process.pid}.${++_tmpSeq}.tmp`;   // 同じ名前だと、重なった書き込みの片方が rename で落ちる
     await fsP.writeFile(tmp, JSON.stringify(obj, null, 2) + '\n', 'utf-8');
     await fsP.rename(tmp, filePath);
   } catch (e) {
@@ -1083,9 +1084,12 @@ function normalizeAppName(name) {
 // System Events (osascript) を fallback として使う。
 // osascript fallback は System Events の set position/set size で動作し、
 // set bounds と違ってグローバル座標で解釈される。
+// 戻り値 (mac): AX から見つからず、動かせなかった窓の番号。別のデスクトップに居る・相手のアプリが
+// 時間内に答えなかった、のどちらか。
 async function batchMove(cmds) {
-  if (!cmds.length) return;
-  if (!axHelper) return;
+  const missing = [];
+  if (!cmds.length) return missing;
+  if (!axHelper) return missing;
   const t0 = Date.now();
   try {
     if (IS_MAC) {
@@ -1099,6 +1103,7 @@ async function batchMove(cmds) {
           const cmd = byWn.get(d.windowNumber);
           if (!cmd) continue;
           const c = classifyPlacement(cmd, d);
+          if (c.code === 'missing') missing.push(d.windowNumber);
           placementIssues.record(d.windowNumber, cmd.app, cmd, d, c);
           if (process.env.TIN_DEBUG_PLACEMENT) console.log(`[tin] placement ${d.windowNumber}:${cmd.app} → ${c.code} (${c.dx},${c.dy},${c.dw},${c.dh})`);
           if (needsRetry(c)) retry.push({ cmd, c });
@@ -1112,13 +1117,14 @@ async function batchMove(cmds) {
         if (again.length) console.log(`[tin] placement still off: ${again.map(r => `${r.cmd.windowNumber}:${r.cmd.app}:${r.c.code}(${r.c.dx},${r.c.dy},${r.c.dw},${r.c.dh})`).join(' ')}`);
       }
       const dt = Date.now() - t0;
-      if (dt > 30) console.log(`[tin] batchMove(native): ${dt}ms ${cmds.length}win`);
-      return;
+      if (dt > 30) console.log(`[tin] batchMove(native): ${dt}ms ${cmds.length}win${missing.length ? ` (${missing.length} not reachable)` : ''}`);
+      return missing;
     }
     const moved = axHelper.moveWindows(cmds, false);
     const dt = Date.now() - t0;
     if (dt > 30) console.log(`[tin] batchMove(native): ${dt}ms ${cmds.length}win moved=${moved}`);
   } catch (e) { console.warn('[tin] batchMove(native) failed:', e?.message || e); }
+  return missing;
   // osascript fallback は廃止 — System Events が全アプリに Automation 権限を要求するため
 }
 
@@ -1385,11 +1391,38 @@ async function retileAll(ws, fireAndForget = false, positionOnly = false) {
       if (axHelper) {
         try { await moveWindowsAwait(moveCmds, true); return; } catch {}
       }
-      await batchMove(moveCmds);
+      noteUnreached(ws, await batchMove(moveCmds));
     } else {
-      await batchMove(moveCmds);
+      noteUnreached(ws, await batchMove(moveCmds));
     }
   }
+}
+
+// 並べ直しで届かなかった窓を覚えておき、見えるようになったら poll が並べ直す。見えないデスクトップに居る間に
+// マスの大きさが変わった場合と、相手のアプリが混んで答えなかった場合に、古い大きさのまま残らないようにする。
+const UNREACHED_RETRY_MAX = 5;   // 見えているのに答えないアプリを、いつまでも追いかけない
+function noteUnreached(ws, missing, { retry = false } = {}) {
+  if (!IS_MAC) return;
+  ws._unreached = new Set(missing || []);
+  ws._unreachedTries = retry ? (ws._unreachedTries || 0) + 1 : 0;
+}
+function retryUnreached(ws, liveMap) {
+  if (!ws._unreached?.size || ws._unreachedBusy || (ws._unreachedTries || 0) >= UNREACHED_RETRY_MAX) return;
+  const cmds = [];
+  for (const wn of ws._unreached) {
+    const info = ws.snappedExternals.get(wn);
+    if (!info) { ws._unreached.delete(wn); continue; }
+    const b = liveMap.has(wn) ? getSlotBounds(ws, info.slot) : null;
+    if (b) cmds.push({ windowNumber: info.windowNumber, pid: info.pid, app: info.app, title: info.title, ...b });
+  }
+  if (!cmds.length) return;
+  const waiting = [...ws._unreached].filter(wn => !liveMap.has(wn));   // まだ見えない窓は待ち続ける
+  ws._unreachedBusy = true;
+  console.log(`[tin] retile ${cmds.length} window(s) that were not reachable in "${ws.name}"`);
+  batchMove(cmds)
+    .then(missing => noteUnreached(ws, [...waiting, ...missing], { retry: missing.length > 0 }))
+    .catch(() => {})
+    .finally(() => { ws._unreachedBusy = false; });
 }
 
 // ── slot 占有の一元判定 ──
@@ -3264,6 +3297,7 @@ function createWorkspace(name, savedState) {
     // liveMap 構築: windowNumber → window (O(1) lookup)
     const liveMap = new Map();
     for (const w of windows) liveMap.set(w.windowNumber, w);
+    if (IS_MAC) retryUnreached(ws, liveMap);
 
     // Title fallback: スナップ済みウィンドウのタイトルのみ osascript で補完。
     // 全ウィンドウに適用すると 4ws × 15app × 2 osascript = ~120プロセス/5s になる。
@@ -4315,9 +4349,15 @@ async function getClaudeStatuses() {
   try {
     // コマンドのベース名が claude のプロセスに限定（claude-watchdog.sh や
     // /tmp/claude-501 を参照する clangd 等、"claude を含むだけ" の誤検知を排除）
-    const { stdout: ps } = await execAsync("ps -axo tty,command | awk '{c=$2; sub(/.*\\//, \"\", c); if (c==\"claude\") print $1}'", { timeout: 3000 });
-    _statusFailStreak = 0;  // ps が時間内に通った = システムは応答している
-    const ttys = new Set(ps.split('\n').map(s => s.trim()).filter(t => t && t !== '??'));
+    // ps は 1 回に CPU 0.5 秒かかり、混むと時間切れで落ちる → native で端末のプロセスだけを見る
+    let ttys;
+    if (axHelper && axHelper.ttysRunningAsync) {
+      ttys = new Set(await axHelper.ttysRunningAsync('claude'));
+    } else {
+      const { stdout: ps } = await execAsync("ps -axo tty,command | awk '{c=$2; sub(/.*\\//, \"\", c); if (c==\"claude\") print $1}'", { timeout: 3000 });
+      ttys = new Set(ps.split('\n').map(s => s.trim()).filter(t => t && t !== '??'));
+    }
+    _statusFailStreak = 0;  // 時間内に通った = システムは応答している
     if (!ttys.size) { _statusCacheAt = Date.now(); return (_statusCache = { tabs: [], ttys }); }
     // ── PC 負荷の設計(実測ベース) ──
     // every tab of every window の一括取得(3 Apple Events)で tty/title/contents を
@@ -5127,7 +5167,7 @@ function startRestServer() {
       return restReply(res, 200, { ok: true, windows: wins.map(w => ({
         windowNumber: w.windowNumber, app: w.app, title: w.title, pid: w.pid,
         x: w.x, y: w.y, width: w.width, height: w.height,
-        snapped: isExternalSnapped(w.windowNumber),
+        snapped: !!isExternalSnapped(w.windowNumber),   // workspace そのものを入れると JSON にできない
       })) });
     }
 

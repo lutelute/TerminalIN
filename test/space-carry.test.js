@@ -826,6 +826,32 @@ test('Mission Control: 開く処理で例外が出ても、しまった窓は元
   assert.strictEqual(byWn.get(3).space, 3);
 });
 
+test('Mission Control: 開く合図が飲まれて開かなくても、1 回押し直して山ごと運ぶ (1 枚ずつに落ちない)', async () => {
+  const wins = [term(1, 0), term(2, 400), term(3, 800)];
+  const { ax, st, byWn, mc } = fakeMc({ windows: wins, thumbs: STACK });
+  const toggle = ax.mcToggle;
+  let swallowed = 0;
+  ax.mcToggle = () => { if (!swallowed) { swallowed++; st.log.push('mc swallowed'); return true; } return toggle(); };
+  const r = await carryToSpace({ ...deps(ax), liveTitles: liveFrom(byWn), sourceWindows: visibleFrom(byWn, st) },
+    { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.map(ext) });
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  assert.ok(wins.every(w => byWn.get(w.wn).space === 10), st.log.join(','));
+  assert.deepStrictEqual(st.log.filter(l => l.startsWith('grab')), ['grab group 1+2+3'], st.log.join(','));
+  assert.strictEqual(mc.open, false, '開いたまま残さない');
+});
+
+test('Mission Control: 2 回とも開かなければ諦めて切替キーで運ぶ (押し続けない)', async () => {
+  const wins = [term(1, 0), term(2, 400)];
+  const { ax, byWn, st } = fakeMc({ windows: wins, thumbs: STACK });
+  let toggles = 0;
+  ax.mcToggle = () => { toggles++; return true; };
+  const r = await carryToSpace({ ...deps(ax), liveTitles: liveFrom(byWn), sourceWindows: visibleFrom(byWn, st) },
+    { plan: planCarry(SPACES, 3, { direction: 1 }), hotkeys: HK, externals: wins.map(ext) });
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  assert.strictEqual(toggles, 2, st.log.join(','));
+  assert.ok(wins.every(w => byWn.get(w.wn).space === 10), st.log.join(','));
+});
+
 test('Mission Control: しまうのが効かなかった窓は 1 回だけやり直して戻す', async () => {
   const { wins, thumbs, ours } = MIXED();
   const f = fakeMc({ windows: wins, own: [], thumbs });
