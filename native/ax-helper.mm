@@ -1199,6 +1199,62 @@ static napi_value SetWindowSticky(napi_env env, napi_callback_info info) {
     return result;
 }
 
+// ── 重ね順 (手前→奥) ──
+// listWindows と違い、題名を AX で補わない。窓の重なりだけが要るときに使う (相手のアプリに問い合わせない)。
+// 戻り値: [{ windowNumber, pid, layer, alpha, x, y, width, height }]
+static napi_value ListZOrder(napi_env env, napi_callback_info) {
+    napi_value result; napi_create_array(env, &result);
+    @autoreleasepool {
+        CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+        if (!list) return result;
+        uint32_t idx = 0;
+        for (NSDictionary *win in (__bridge NSArray *)list) {
+            NSDictionary *b = win[(__bridge NSString *)kCGWindowBounds];
+            NSNumber *wn = win[(__bridge NSString *)kCGWindowNumber];
+            if (!b || !wn) continue;
+            NSNumber *alpha = win[(__bridge NSString *)kCGWindowAlpha];
+            napi_value o, v; napi_create_object(env, &o);
+            auto setNum = [&](const char *key, double d) { napi_create_double(env, d, &v); napi_set_named_property(env, o, key, v); };
+            setNum("windowNumber", [wn intValue]);
+            setNum("pid", [win[(__bridge NSString *)kCGWindowOwnerPID] intValue]);
+            setNum("layer", [win[(__bridge NSString *)kCGWindowLayer] intValue]);
+            setNum("alpha", alpha ? [alpha doubleValue] : 1);
+            setNum("x", [b[@"X"] doubleValue]); setNum("y", [b[@"Y"] doubleValue]);
+            setNum("width", [b[@"Width"] doubleValue]); setNum("height", [b[@"Height"] doubleValue]);
+            napi_set_element(env, result, idx++, o);
+        }
+        CFRelease(list);
+    }
+    return result;
+}
+
+// getNativeWindowHandle() のポインタ (NSView*) から自分の NSWindow を得る
+static NSWindow *ownWindowFromHandle(napi_env env, napi_value handle) {
+    uint64_t ptr = 0; bool lossless = false; napi_valuetype t;
+    if (napi_typeof(env, handle, &t) != napi_ok || t != napi_bigint) return nil;
+    if (napi_get_value_bigint_uint64(env, handle, &ptr, &lossless) != napi_ok || !ptr) return nil;
+    id obj = (__bridge id)(void *)ptr;
+    if ([obj isKindOfClass:[NSView class]]) return [(NSView *)obj window];
+    return [obj isKindOfClass:[NSWindow class]] ? (NSWindow *)obj : nil;
+}
+// orderWindowBelow(handle, windowNumber) → bool
+// 自分の窓だけを、指定した窓 (他のアプリの窓でもよい) のすぐ下へ入れる。相手の窓にも前面のアプリにも触らない。
+static napi_value OrderWindowBelow(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    int32_t wn = 0;
+    bool ok = false;
+    if (argc >= 2 && napi_get_value_int32(env, args[1], &wn) == napi_ok && wn > 0) {
+        @try {
+            NSWindow *w = ownWindowFromHandle(env, args[0]);
+            if (w && [w isVisible]) { [w orderWindow:NSWindowBelow relativeTo:wn]; ok = true; }
+        } @catch (NSException *e) { NSLog(@"[ax-helper] orderWindowBelow: %@", e); }
+    }
+    napi_value r; napi_get_boolean(env, ok, &r);
+    return r;
+}
+
 // ── NSWindow ポインタから CGWindowID を取得 ──
 // win.getNativeWindowHandle() で得た Buffer の先頭 8 バイトをそのまま BigInt で渡す。
 // transparent ウィンドウも CGWindowList に依存しないため確実に取得できる。
@@ -2053,6 +2109,12 @@ static napi_value Init(napi_env env, napi_value exports) {
 
     napi_create_function(env, NULL, 0, GetWindowNumbersByPid, NULL, &fn);
     napi_set_named_property(env, exports, "getWindowNumbersByPid", fn);
+
+    napi_create_function(env, NULL, 0, ListZOrder, NULL, &fn);
+    napi_set_named_property(env, exports, "listZOrder", fn);
+
+    napi_create_function(env, NULL, 0, OrderWindowBelow, NULL, &fn);
+    napi_set_named_property(env, exports, "orderWindowBelow", fn);
 
     napi_create_function(env, NULL, 0, TtysRunningAsync, NULL, &fn);
     napi_set_named_property(env, exports, "ttysRunningAsync", fn);
