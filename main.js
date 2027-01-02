@@ -19,6 +19,7 @@ const { planCarry, groupCarry, workspaceDesktops, pressDesktop, visibleSpace, wi
 const { findRelinkTarget, matchPersistedToLive } = require('./lib/snap-relink');
 const { classifyPlacement, needsRetry, createPlacementIssues } = require('./lib/placement');
 const { planGroupOrder } = require('./lib/group-order');
+const claudeSessions = require('./lib/claude-sessions');
 // mac: 置いたあとに読み戻した枠から分かった「はみ出し」(アプリの下限で小さくできない窓)。Windows は win-helper の getMoveIssues
 const placementIssues = createPlacementIssues();
 // 画面の snapped 一覧を hydrate-snapped で置き換えたあとは、次の poll で必ず snappedList を送り直す
@@ -4263,6 +4264,11 @@ function readHookStates() {
     } catch {} // 書き込み途中の読みは無視（次のイベントで再読込される）
   }
 }
+function nudgeClaudeStatus() {
+  for (const [, ws] of workspaces) {
+    if (ws.win && !ws.win.isDestroyed()) ws.win.webContents.send('claude-status-nudge');
+  }
+}
 function watchHookDir() {
   try { fs.mkdirSync(TIN_HOOK_DIR, { recursive: true }); } catch {}
   readHookStates();
@@ -4270,12 +4276,10 @@ function watchHookDir() {
     fs.watch(TIN_HOOK_DIR, () => {
       readHookStates();
       // 300ms debounce して renderer に再判定を促す（6秒 poll を待たずに反映）
-      if (_hookNudgeTimer) return;
+      if (_hookNudgeTimer || !_hooksNeeded) return;
       _hookNudgeTimer = setTimeout(() => {
         _hookNudgeTimer = null;
-        for (const [, ws] of workspaces) {
-          if (ws.win && !ws.win.isDestroyed()) ws.win.webContents.send('claude-status-nudge');
-        }
+        nudgeClaudeStatus();
       }, 300);
     });
   } catch (e) { console.warn('[tin] hook dir watch failed:', e?.message || e); }
@@ -4371,10 +4375,107 @@ let _statusCache = null;
 let _statusCacheAt = 0;
 let _statusFailStreak = 0;    // ps/osascript の連続失敗回数
 let _statusBackoffUntil = 0;  // この時刻まで状態ポーリングを休止
+// ── Terminal のタブの一覧 ──
+// every tab of every window の一括取得(3〜5 Apple Events)で取る。タブ毎ループは
+// タブ数×3イベントの往復になり Terminal ビジー時に数秒〜十数秒待たされる
+// (実測: タブ毎8秒 → 一括0.3秒)。
+// withContents のときは contents(現在画面のみ・数KB/タブ)も取る。history(スクロール
+// バック全文、1タブ200KB超)は転送しない。※contents は AppleScript 予約語と衝突して
+// tab オブジェクト自身が返るため raw コード «property pcnt» で参照する。
+// 判定は JS 側で行い、レコードは RS(0x1e)/US(0x1f) 区切りで受け取る。
+// ※ tell application "Terminal" は未起動だと Apple Event が Terminal を自動起動
+//   してしまう(quit しても 6 秒以内に復活)ため、is running を先に確認して回避。
+async function readTerminalTabs(withContents) {
+  const script = [
+    'set rs to character id 30', 'set us to character id 31',
+    'if application "Terminal" is not running then return ""',
+    'tell application "Terminal"',
+    'set wl to id of every window',
+    'set tl to tty of every tab of every window',
+    'set cl to custom title of every tab of every window',
+    'set el to selected of every tab of every window',
+    ...(withContents ? ['set pl to «property pcnt» of every tab of every window'] : []),
+    'end tell',
+    'set out to ""',
+    'repeat with wi from 1 to count tl', 'try',
+    'set wi1 to item wi of wl', 'set wt to item wi of tl', 'set wc to item wi of cl', 'set we to item wi of el',
+    ...(withContents ? ['set wp to item wi of pl'] : []),
+    'repeat with ti from 1 to count wt', 'try',
+    'set t1 to item ti of wt', 'set c1 to item ti of wc', 'set e1 to item ti of we',
+    withContents ? 'set p1 to item ti of wp' : 'set p1 to ""',
+    'if t1 is missing value then set t1 to ""',
+    'if c1 is missing value then set c1 to ""',
+    'if p1 is missing value then set p1 to ""',
+    'set out to out & (wi1 as string) & us & (t1 as string) & us & (c1 as string) & us & (e1 as string) & us & (p1 as string) & rs',
+    'end try', 'end repeat', 'end try', 'end repeat', 'return out',
+  ].join('\n');
+  const { stdout } = await execFileAsync('osascript', ['-e', script], { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
+  const tabs = [];
+  for (const rec of stdout.split('\x1e')) {
+    const f = rec.split('\x1f');
+    if (f.length < 5) continue;
+    // Terminal.app の AppleScript `id of window` は CGWindowList の windowNumber と
+    // 同じ値 (実測 2026-09-05)。これで snapped 窓との対応をタイトル文字列に頼らず
+    // 確定できる。custom title 空のタブも tty さえ取れれば対象にする。
+    tabs.push({
+      winId: parseInt(f[0], 10) || 0, tty: f[1].replace('/dev/', '').trim(), title: f[2].trim(),
+      selected: /^true$/i.test(f[3].trim()), contents: f[4],
+    });
+  }
+  return tabs;
+}
+// 窓と tty の対応はめったに変わらないので使い回す。claude の居る端末が変わったら取り直す。
+// 1 窓に複数タブがあるときは、手前のタブの切り替えを拾うため短い間隔で取り直す。
+let _tabMap = { key: '', at: 0, tabs: [] };
+async function terminalTabMap(ttys) {
+  const key = [...ttys].sort().join();
+  const multi = new Set(_tabMap.tabs.map(t => t.winId)).size < _tabMap.tabs.length;
+  if (key !== _tabMap.key || Date.now() - _tabMap.at > (multi ? 5000 : 30000)) {
+    _tabMap = { key, at: Date.now(), tabs: await readTerminalTabs(false) };
+  }
+  return _tabMap.tabs;
+}
+
+// ── Claude Code の状態ファイルの変化を見て、すぐ色を変える (6 秒の poll を待たない) ──
+const CLAUDE_SESSIONS_DIR = path.join(app.getPath('home'), '.claude', 'sessions');
+// 読んだ結果は、変化の知らせ (fs.watch) が来るまで使い回す。知らせが届かないときのため 5 秒で読み直す
+const _sessionStore = { list: [], at: 0, dirty: true };
+async function currentClaudeSessions() {
+  if (_sessionStore.dirty || Date.now() - _sessionStore.at > 5000) {
+    _sessionStore.dirty = false;
+    _sessionStore.at = Date.now();
+    _sessionStore.list = await claudeSessions.readSessions(CLAUDE_SESSIONS_DIR);
+  }
+  return _sessionStore.list;
+}
+// 状態ファイルの無い claude が居るか。居なければ hooks の知らせ (道具を 1 回使うたびに来る) で再判定しない
+let _hooksNeeded = true;
+function watchClaudeSessions() {
+  let key = '', pids = '', timer = null;
+  const check = async () => {
+    timer = null;
+    const list = await currentClaudeSessions();
+    const k = claudeSessions.sessionsKey(list);
+    if (k === key) return;
+    key = k;
+    const p = list.map(s => s.pid).sort().join();
+    if (p !== pids) { pids = p; _statusCacheAt = 0; }   // claude が増減した → プロセスの一覧も取り直す
+    nudgeClaudeStatus();
+  };
+  try {
+    fs.watch(CLAUDE_SESSIONS_DIR, (_ev, f) => {
+      if (f && !claudeSessions.SESSION_FILE_RE.test(f)) return;
+      _sessionStore.dirty = true;
+      if (timer) return;
+      timer = setTimeout(() => { check().catch(() => {}); }, 200);
+    });
+  } catch (e) { console.warn('[tin] claude sessions watch unavailable:', e?.message || e); }
+}
+
 async function getClaudeStatuses() {
   // Windows: 外部 Terminal.app の tab 内容を読む手段が無いため ps/osascript 経路は無効。
   // 外部ターミナルの claude 状態検出は未対応 (組み込み PTY は tailBuf で別途検出)。
-  if (IS_WIN) return (_statusCache = { tabs: [], ttys: new Set() });
+  if (IS_WIN) return (_statusCache = { tabs: [], ttys: new Set(), procs: [] });
   // 再入防止: 前回の osascript がまだ走っていたら直近結果を返す。poll(6秒) と
   // hooks nudge が重なっても osascript プロセスを積み上げない(PC 負荷の安全弁)
   if (_statusBusy) return _statusCache;
@@ -4386,33 +4487,29 @@ async function getClaudeStatuses() {
   // (0.3秒) を再実行しない。tabs/ttys は 2 秒前の値で十分 — hookStates は別経路
   // (fs.watch→readHookStates)で常に最新になり、classifyClaudeState が ts 比較で
   // 「hook の方が新しければ hook 優先」にするため通知遅延も生じない
-  if (_statusCache && Date.now() - _statusCacheAt < 2000) return _statusCache;
+  // 状態ファイルで全部分かるときは、claude の増減も watchClaudeSessions が知らせるので間隔を延ばす
+  if (_statusCache && Date.now() - _statusCacheAt < (_hooksNeeded ? 2000 : 5000)) return _statusCache;
   _statusBusy = true;
   try {
     // コマンドのベース名が claude のプロセスに限定（claude-watchdog.sh や
     // /tmp/claude-501 を参照する clangd 等、"claude を含むだけ" の誤検知を排除）
     // ps は 1 回に CPU 0.5 秒かかり、混むと時間切れで落ちる → native で端末のプロセスだけを見る
-    let ttys;
-    if (axHelper && axHelper.ttysRunningAsync) {
-      ttys = new Set(await axHelper.ttysRunningAsync('claude'));
+    let procs = [];
+    if (axHelper && axHelper.procsRunningAsync) {
+      procs = await axHelper.procsRunningAsync('claude');
     } else {
-      const { stdout: ps } = await execAsync("ps -axo tty,command | awk '{c=$2; sub(/.*\\//, \"\", c); if (c==\"claude\") print $1}'", { timeout: 3000 });
-      ttys = new Set(ps.split('\n').map(s => s.trim()).filter(t => t && t !== '??'));
+      const { stdout: ps } = await execAsync("ps -axo pid,tty,command | awk '{c=$3; sub(/.*\\//, \"\", c); if (c==\"claude\") print $1, $2}'", { timeout: 3000 });
+      procs = ps.split('\n').map(l => l.trim().split(/\s+/)).filter(a => a.length === 2 && a[1] !== '??').map(([pid, tty]) => ({ pid: Number(pid), tty }));
     }
+    const ttys = new Set(procs.map(p => p.tty));
     _statusFailStreak = 0;  // 時間内に通った = システムは応答している
-    if (!ttys.size) { _statusCacheAt = Date.now(); return (_statusCache = { tabs: [], ttys }); }
-    // ── PC 負荷の設計(実測ベース) ──
-    // every tab of every window の一括取得(3 Apple Events)で tty/title/contents を
-    // 取る。タブ毎ループはタブ数×3イベントの往復になり Terminal ビジー時に数秒〜
-    // 十数秒待たされる(実測: タブ毎8秒 → 一括0.3秒)。
-    // contents(現在画面のみ・数KB/タブ)を使い、history(スクロールバック全文、
-    // 1タブ200KB超)は転送しない。※contents は AppleScript 予約語と衝突して
-    // tab オブジェクト自身が返るため raw コード «property pcnt» で参照する。
-    // 判定は JS 側(下)で行い、レコードは RS(0x1e)/US(0x1f) 区切りで受け取る。
-    // ※ tell application "Terminal" は未起動だと Apple Event が Terminal を自動起動
-    //   してしまう(quit しても 6 秒以内に復活)ため、is running を先に確認して回避。
-    const script = 'set rs to character id 30\nset us to character id 31\nif application "Terminal" is not running then return ""\ntell application "Terminal"\nset wl to id of every window\nset tl to tty of every tab of every window\nset cl to custom title of every tab of every window\nset el to selected of every tab of every window\nset pl to «property pcnt» of every tab of every window\nend tell\nset out to ""\nrepeat with wi from 1 to count tl\ntry\nset wi1 to item wi of wl\nset wt to item wi of tl\nset wc to item wi of cl\nset we to item wi of el\nset wp to item wi of pl\nrepeat with ti from 1 to count wt\ntry\nset t1 to item ti of wt\nset c1 to item ti of wc\nset e1 to item ti of we\nset p1 to item ti of wp\nif t1 is missing value then set t1 to ""\nif c1 is missing value then set c1 to ""\nif p1 is missing value then set p1 to ""\nset out to out & (wi1 as string) & us & (t1 as string) & us & (c1 as string) & us & (e1 as string) & us & (p1 as string) & rs\nend try\nend repeat\nend try\nend repeat\nreturn out';
-    const { stdout: term } = await execFileAsync('osascript', ['-e', script], { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
+    if (!ttys.size) { _statusCacheAt = Date.now(); return (_statusCache = { tabs: [], ttys, procs }); }
+    // どの窓がどの tty か。状態は Claude Code の状態ファイルから分かるので、画面の中身は聞かない
+    let tabs = await terminalTabMap(ttys);
+    // 状態ファイルの無い claude (古い版など) がタブに居るときだけ、従来どおり画面から判定する
+    const live = claudeSessions.stateByTty(await currentClaudeSessions(), procs);
+    _hooksNeeded = procs.some(p => !live.has(p.tty));
+    if (tabs.some(t => ttys.has(t.tty) && !live.has(t.tty))) tabs = await readTerminalTabs(true);
     // ── 判定(JS 側) ──
     // 窓は画面の最後22行(桁数に依存しない)。フッター/メニュー/入力ボックス/
     // statusline は画面下部に固定なので必ず入り、上部の過去本文は除外される。
@@ -4423,19 +4520,9 @@ async function getClaudeStatuses() {
     // perm: 番号選択メニュー(❯ N. と別番号行の組)。2択 Yes/No 固定をやめ、
     //       3択許可・AskUserQuestion・日本語選択肢も拾う。カーソル位置(❯ 1/2/3)非依存。
     const list = [];
-    for (const rec of term.split('\x1e')) {
-      const f = rec.split('\x1f');
-      if (f.length < 5) continue;
-      // f = [window id, tty, custom title, selected, contents]
-      // Terminal.app の AppleScript `id of window` は CGWindowList の windowNumber と
-      // 同じ値 (実測 2026-09-05)。これで snapped 窓との対応をタイトル文字列に頼らず
-      // 確定できる。custom title 空のタブも tty さえ取れれば対象にする。
-      const winId = parseInt(f[0], 10) || 0;
-      const tty = f[1].replace('/dev/', '').trim();
-      const title = f[2].trim();
-      const selected = /^true$/i.test(f[3].trim());
+    for (const { tty, title, winId, selected, contents } of tabs) {
       if (!ttys.has(tty)) continue;
-      const tail = f[4].split('\n').slice(-22).join('\n');
+      const tail = contents.split('\n').slice(-22).join('\n');
       let state = 'live';
       if (tail.includes('esc to interrupt') || BUSY_SPINNER_RE.test(tail)) state = 'busy';
       else if ((tail.includes('❯ 1.') && tail.includes(' 2. ')) || (tail.includes('❯ 2.') && tail.includes(' 1. '))
@@ -4443,7 +4530,7 @@ async function getClaudeStatuses() {
       list.push({ tty, title, state, winId, selected });
     }
     _statusCacheAt = Date.now();
-    return (_statusCache = { tabs: list, ttys });
+    return (_statusCache = { tabs: list, ttys, procs });
   } catch (e) {
     console.warn('[tin] getClaudeStatuses failed:', e?.message || e, '|| STDERR:', (e && e.stderr) ? String(e.stderr).trim() : '(empty)');
     _statusFailStreak++;
@@ -4494,6 +4581,7 @@ const CLAUDE_STATE_META = {
   perm:  { color: '#e0443e', label: '許可待ち' },  // 🔴 即対応
   input: { color: '#e0a000', label: '入力待ち' },  // 🟡 要対応(claude が指示を待っている)
   busy:  { color: '#3c78e6', label: '処理中' },    // 🔵 待てば良い
+  bg:    { color: '#2a9187', label: '裏で処理中' }, // 🟢 返答は済み、裏のコマンドが終わると自分で再開する
 };
 function classifyClaudeState(m, title) {
   // 優先順位: 「画面スキャンと hook の新しい方」を優先する。
@@ -4521,10 +4609,12 @@ ipcMain.handle('status-colorize', async (event) => {
   readHookStates();
   const r = await getClaudeStatuses();
   if (r === null) return { ok: false, error: 'status 取得失敗' };
-  const { tabs, ttys } = r;
+  const { tabs, ttys, procs } = r;
+  // 状態そのものは tabs/procs (数秒使い回す) と別に、いつも最新を見る
+  const live = claudeSessions.stateByTty(await currentClaudeSessions(), procs);
   // claude 非稼働の窓は colors に入れない → renderer がスロット識別色にフォールバック。
   // 「色が付いている＝claude セッションがある」という意味論を保つ。
-  const colors = {}, states = {}, labels = {};
+  const colors = {}, states = {}, labels = {}, sinces = {};
   for (const [wn, info] of ws.snappedExternals) {
     const t = info.title || '';
     // ① window id の完全一致 (Terminal.app)。文字列に依存しないので確実。
@@ -4542,19 +4632,22 @@ ipcMain.handle('status-colorize', async (event) => {
       });
     }
     if (!m) continue;                                // claude 非稼働 → 状態なし
-    const st = classifyClaudeState(m, t);
+    const lv = live.get(m.tty);
+    const st = lv ? lv.state : classifyClaudeState(m, t);
     colors[wn] = CLAUDE_STATE_META[st].color;
     states[wn] = st;
-    labels[wn] = CLAUDE_STATE_META[st].label;
+    labels[wn] = lv?.label || CLAUDE_STATE_META[st].label;
+    if (lv?.since) sinces[wn] = lv.since;
   }
   // 内蔵 PTY (grid terminal): 出力ストリーム + hooks で同じ状態判定
   const ptyStates = {};
   for (const [slot, gw] of ws.gridWindows) {
-    const st = classifyPtyState(gw, ttys);
+    const lv = live.get(gw.tty);
+    const st = lv ? lv.state : classifyPtyState(gw, ttys);
     if (!st) continue;
-    ptyStates[slot] = { state: st, color: CLAUDE_STATE_META[st].color, label: CLAUDE_STATE_META[st].label };
+    ptyStates[slot] = { state: st, color: CLAUDE_STATE_META[st].color, label: lv?.label || CLAUDE_STATE_META[st].label, since: lv?.since };
   }
-  return { ok: true, colors, states, labels, ptyStates };
+  return { ok: true, colors, states, labels, sinces, ptyStates };
 });
 
 async function triggerAutoSnap(opts = {}) {
@@ -4700,6 +4793,7 @@ app.whenReady().then(async () => {
   startFrontmostPoll();
   registerHotkeys();
   watchHookDir();   // Claude Code hooks の状態ファイル監視（設置済みなら即時状態反映）
+  if (!IS_WIN) watchClaudeSessions();
   if (appSettings.orchApi) startRestServer();
 
   // stickyWindows=false の場合: 残存 sticky を起動時に即解除 (前バージョンの遺産を清掃)

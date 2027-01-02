@@ -9,7 +9,8 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
-#include <set>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -1351,12 +1352,25 @@ static napi_value ListWindowsAllSpaces(napi_env env, napi_callback_info info) {
     return result;
 }
 
-// ── コマンド名 name のプロセスが動いている端末 (tty) の一覧 ──
+// ── コマンド名 name の、端末に付いたプロセスの一覧 (pid と tty) ──
 // `ps -axo tty,command` の代わり。ps は全プロセス (実測 1,800) の情報を整形するので 1 回に CPU 0.5 秒かかり、
 // 混んでいると 3 秒の時間切れで落ちて状態の色が止まっていた。ここは端末に付いたプロセスの引数だけを読む (約 40ms)。
 // 名前は ps と同じく argv[0] の最初の語の末尾で見る (claude は実体のファイル名が版番号なので p_comm では分からない)。
-static std::vector<std::string> doTtysRunning(const std::string &name) {
-    std::vector<std::string> out;
+// 端末の番号 → 名前 ('ttys012')。devname_r は呼ぶたびに /dev を総なめして 1 つずつ lstat するので
+// (端末 40 枚で TiN の CPU の大半を占めていた、2027-01-02 実測)、一度調べたら覚えておく。番号と名前の組は変わらない。
+static std::string ttyNameOf(dev_t dev) {
+    static std::mutex lock;
+    static std::map<dev_t, std::string> names;
+    std::lock_guard<std::mutex> g(lock);
+    auto it = names.find(dev);
+    if (it != names.end()) return it->second;
+    char dn[64];
+    if (!devname_r(dev, S_IFCHR, dn, sizeof(dn))) return "";
+    return names[dev] = dn;
+}
+struct TtyProc { pid_t pid; std::string tty; };
+static std::vector<TtyProc> doProcsRunning(const std::string &name) {
+    std::vector<TtyProc> out;
     int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
     size_t size = 0;
     if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0) return out;
@@ -1367,12 +1381,11 @@ static std::vector<std::string> doTtysRunning(const std::string &name) {
     int am[2] = { CTL_KERN, KERN_ARGMAX };
     if (sysctl(am, 2, &argMax, &amSize, NULL, 0) != 0 || argMax <= 0) return out;
     std::vector<char> args(argMax);
-    std::set<dev_t> seen;
     const struct kinfo_proc *procs = (const struct kinfo_proc *)buf.data();
     const size_t n = size / sizeof(struct kinfo_proc);
     for (size_t i = 0; i < n; i++) {
         const dev_t dev = procs[i].kp_eproc.e_tdev;
-        if (dev == NODEV || seen.count(dev)) continue;
+        if (dev == NODEV) continue;
         int q[3] = { CTL_KERN, KERN_PROCARGS2, procs[i].kp_proc.p_pid };
         size_t len = args.size();
         if (sysctl(q, 3, args.data(), &len, NULL, 0) != 0 || len <= sizeof(int)) continue;
@@ -1387,39 +1400,42 @@ static std::vector<std::string> doTtysRunning(const std::string &name) {
         const size_t slash = cmd.rfind('/');
         if (slash != std::string::npos) cmd = cmd.substr(slash + 1);
         if (cmd != name) continue;
-        seen.insert(dev);
-        char dn[64];
-        if (devname_r(dev, S_IFCHR, dn, sizeof(dn))) out.push_back(dn);
+        const std::string tty = ttyNameOf(dev);
+        if (!tty.empty()) out.push_back({ procs[i].kp_proc.p_pid, tty });
     }
     return out;
 }
 
-struct TtysJob { std::string name; std::vector<std::string> ttys; napi_deferred deferred; napi_threadsafe_function tsfn; };
-static void ttysJobDone(napi_env env, napi_value, void *, void *data) {
-    TtysJob *job = (TtysJob *)data;
+struct ProcsJob { std::string name; std::vector<TtyProc> procs; napi_deferred deferred; napi_threadsafe_function tsfn; };
+static void procsJobDone(napi_env env, napi_value, void *, void *data) {
+    ProcsJob *job = (ProcsJob *)data;
     if (env) {
         napi_value arr, v; napi_create_array(env, &arr);
-        for (uint32_t i = 0; i < job->ttys.size(); i++) {
-            napi_create_string_utf8(env, job->ttys[i].c_str(), NAPI_AUTO_LENGTH, &v);
-            napi_set_element(env, arr, i, v);
+        for (uint32_t i = 0; i < job->procs.size(); i++) {
+            napi_value obj; napi_create_object(env, &obj);
+            napi_create_int32(env, job->procs[i].pid, &v);
+            napi_set_named_property(env, obj, "pid", v);
+            napi_create_string_utf8(env, job->procs[i].tty.c_str(), NAPI_AUTO_LENGTH, &v);
+            napi_set_named_property(env, obj, "tty", v);
+            napi_set_element(env, arr, i, obj);
         }
         napi_resolve_deferred(env, job->deferred, arr);
     }
     delete job;
 }
-// ttysRunningAsync(name) → Promise<string[]> ('ttys012' の形)
-static napi_value TtysRunningAsync(napi_env env, napi_callback_info info) {
+// procsRunningAsync(name) → Promise<{pid, tty}[]> (tty は 'ttys012' の形。同じ端末に複数あれば全部)
+static napi_value ProcsRunningAsync(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1];
     napi_get_cb_info(env, info, &argc, args, NULL, NULL);
     char name[128] = ""; size_t nameLen = 0;
     if (argc >= 1) napi_get_value_string_utf8(env, args[0], name, sizeof(name), &nameLen);
-    TtysJob *job = new TtysJob();
+    ProcsJob *job = new ProcsJob();
     job->name = name;
     napi_value promise, resName;
     napi_create_promise(env, &job->deferred, &promise);
-    napi_create_string_utf8(env, "tin.ttys", NAPI_AUTO_LENGTH, &resName);
-    if (napi_create_threadsafe_function(env, NULL, NULL, resName, 0, 1, NULL, NULL, NULL, ttysJobDone, &job->tsfn) != napi_ok) {
+    napi_create_string_utf8(env, "tin.procs", NAPI_AUTO_LENGTH, &resName);
+    if (napi_create_threadsafe_function(env, NULL, NULL, resName, 0, 1, NULL, NULL, NULL, procsJobDone, &job->tsfn) != napi_ok) {
         napi_value err, msg;
         napi_create_string_utf8(env, "threadsafe function", NAPI_AUTO_LENGTH, &msg);
         napi_create_error(env, NULL, msg, &err);
@@ -1429,7 +1445,7 @@ static napi_value TtysRunningAsync(napi_env env, napi_callback_info info) {
     }
     napi_threadsafe_function tsfn = job->tsfn;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        @autoreleasepool { job->ttys = doTtysRunning(job->name); }
+        @autoreleasepool { job->procs = doProcsRunning(job->name); }
         napi_call_threadsafe_function(tsfn, job, napi_tsfn_blocking);
         napi_release_threadsafe_function(tsfn, napi_tsfn_release);
     });
@@ -2116,8 +2132,8 @@ static napi_value Init(napi_env env, napi_value exports) {
     napi_create_function(env, NULL, 0, OrderWindowBelow, NULL, &fn);
     napi_set_named_property(env, exports, "orderWindowBelow", fn);
 
-    napi_create_function(env, NULL, 0, TtysRunningAsync, NULL, &fn);
-    napi_set_named_property(env, exports, "ttysRunningAsync", fn);
+    napi_create_function(env, NULL, 0, ProcsRunningAsync, NULL, &fn);
+    napi_set_named_property(env, exports, "procsRunningAsync", fn);
 
     napi_create_function(env, NULL, 0, GetWindowIdFromHandle, NULL, &fn);
     napi_set_named_property(env, exports, "getWindowIdFromHandle", fn);
