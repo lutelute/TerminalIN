@@ -18,6 +18,7 @@ const { planCarry, groupCarry, workspaceDesktops, pressDesktop, visibleSpace, wi
   carryToSpace, MAC_TERMINAL_APPS, REASON_TEXT: CARRY_REASON_TEXT } = require('./lib/space-carry');
 const { findRelinkTarget, matchPersistedToLive } = require('./lib/snap-relink');
 const { classifyPlacement, needsRetry, createPlacementIssues } = require('./lib/placement');
+const { planGroupOrder } = require('./lib/group-order');
 // mac: 置いたあとに読み戻した枠から分かった「はみ出し」(アプリの下限で小さくできない窓)。Windows は win-helper の getMoveIssues
 const placementIssues = createPlacementIssues();
 // 画面の snapped 一覧を hydrate-snapped で置き換えたあとは、次の poll で必ず snappedList を送り直す
@@ -1280,17 +1281,54 @@ function applyStackLevel(ws) {
 }
 
 // ── スナップ端末を TiN の上に集める (mac / keepBehind) ──
-// 端末が前面に来たとき (= ユーザーが端末を触った) に [端末] > [TiN] > [他アプリ] へ並べ直す:
-// TiN を moveTop (activate しない) してから、スナップ端末を AXRaise する。いま前面の
-// 端末を最後に上げるのは、AXRaise が main 窓 (キーボードの行き先) を動かすため。
+// 端末が前面に来たとき (= ユーザーが端末を触った) に [端末] > [TiN] > [他アプリ] へ並べ直す。
+// 端末には触らず、TiN の 1 枚だけをいちばん奥の端末のすぐ下へ入れる (lib/group-order.js)。AXRaise は
+// 上げるたびに main 窓 (キーボードの行き先) を動かし、端末が多いとその間カーソルが端末の間を渡り歩いた。
+// 他アプリの窓に隠れた端末があるときだけ、それを AXRaise し、いま前面の端末を最後に上げて戻す。
+// 端末が全部隠れているとき (運搬の直後など) は、従来どおり TiN を moveTop してから全部を上げる。
 // AXRaise はアクティブなアプリの窓より上には行けない (2026-09-14 実測) ので、TiN が
 // アクティブな間は何もしない。端末をドラッグ中 (ボタン押下中) も触らない。
+
+// 今の重なりから、TiN を入れる先と、上げる必要のある端末を決める。分からなければ null (従来の方法で上げる)
+function groupOrderNow(ws) {
+  if (!IS_MAC || !axHelper?.listZOrder || !axHelper.orderWindowBelow) return null;
+  const own = ownWindowIds(ws);
+  if (!own.length) return null;
+  try {
+    const z = axHelper.listZOrder();
+    if (!z.some(w => w.windowNumber === own[0])) return null;   // TiN が今のデスクトップに見えていない
+    return planGroupOrder(z, { own, snapped: [...ws.snappedExternals.keys()], area: ws.win.getBounds() });
+  } catch (e) { console.warn('[tin] group-order failed:', e?.message || e); return null; }
+}
+const raiseCmdsFor = (ws, wns) => wns.map(wn => ws.snappedExternals.get(wn)).filter(Boolean)
+  .map(i => ({ windowNumber: i.windowNumber, pid: i.pid, app: i.app, title: i.title }));
+function orderTinBelow(ws, wn) {
+  const put = (win) => !!win && !win.isDestroyed() && axHelper.orderWindowBelow(win.getNativeWindowHandle().readBigUInt64LE(0), wn);
+  if (!put(ws.win)) return false;
+  for (const [, gw] of ws.gridWindows) put(gw.win);   // 内蔵端末は TiN のすぐ上 (あとから同じ所へ入れる)
+  return true;
+}
+
 function raiseGroupAboveTin(ws, activeWn) {
   if (!IS_MAC || appSettings.keepBehind === false) return false;
   if (spaceCarryActive()) return false;   // 別デスクトップへ運んでいる最中 (TiN が掴む点を覆う)
   if (!ws || !ws.win || ws.win.isDestroyed() || ws.win.isFocused()) return false;
   if (ws._editMode || ws._hasOverlay) return false;
   if (axHelper?.isMouseButtonDown?.()) return false;
+  const plan = groupOrderNow(ws);
+  if (plan && plan.anchor) {
+    try {
+      if (orderTinBelow(ws, plan.anchor)) {
+        ws._needsGroupRaise = false;
+        if (plan.raise.length) {
+          console.log(`[tin] group-order: raise ${plan.raise.length}/${ws.snappedExternals.size} covered by other apps`);
+          windowOps.raise(raiseCmdsFor(ws, [...plan.raise, plan.front]))
+            .catch(e => console.warn('[tin] group-raise failed:', e?.message || e));
+        }
+        return true;
+      }
+    } catch (e) { console.warn('[tin] group-order failed:', e?.message || e); }
+  }
   try { ws.win.moveTop(); } catch {}
   for (const [, gw] of ws.gridWindows) {
     try { if (gw.win && !gw.win.isDestroyed()) gw.win.moveTop(); } catch {}
@@ -1346,9 +1384,13 @@ async function raiseAllWorkspaceWindows(ws, force = false) {
       const active = infos.filter(i => i.slot === ws.activeTabSlot);
       if (active.length) infos = active;
     }
-    const cmds = infos.map(info => ({
+    let cmds = infos.map(info => ({
       windowNumber: info.windowNumber, pid: info.pid, app: info.app, title: info.title,
     }));
+    // 他アプリの窓に隠れた端末だけを上げる。全部を上げると、終わる前に端末を押したとき、残りの分が
+    // カーソルを別の端末へ持っていく (TiN を押すたびに呼ばれる)
+    const plan = ws.viewMode === 'tab' ? null : groupOrderNow(ws);
+    if (plan) cmds = plan.raise.length ? raiseCmdsFor(ws, [...plan.raise, ...(plan.anchor ? [plan.front] : [])]) : [];
     await raiseSpecificWindows(cmds);
   }
 
